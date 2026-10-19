@@ -4,7 +4,7 @@
 # next line at once. No model involved; start one per GPU and leave them running.
 #
 #   setsid nohup training/fleet/gpu_worker.sh tars0 > /dev/null 2>&1 &
-#   slots: tars0 tars1 case0 case1 desktop
+#   slots: tars0 tars1 case0 case1 ur5 desktop   (ur5 = the UR5 PC, GPU 0, <= 1024 envs)
 #
 # Queue: training/logs/fleet/<slot>.queue, one run per line (append with enqueue.sh):
 #   NAME TARGET SEED|- <train.py args ...>
@@ -17,7 +17,7 @@
 # Stop the worker after its current run: touch training/logs/fleet/<slot>.stop
 set -u
 cd "$(dirname "$0")/../.."
-slot="${1:?slot: tars0 tars1 case0 case1 desktop}"
+slot="${1:?slot: tars0 tars1 case0 case1 ur5 desktop}"
 dir=training/logs/fleet
 queue="$dir/$slot.queue"
 mkdir -p "$dir" training/logs/queue training/logs/waves
@@ -25,6 +25,7 @@ touch "$queue"
 PY=deps/IsaacLab/.venv/bin/python
 case "$slot" in
   tars0|tars1|case0|case1) host="${slot%[01]}"; gpu="${slot: -1}"; HOSTNAME_FULL="$host.inf.ethz.ch" ;;
+  ur5) host=ur5; gpu=0; HOSTNAME_FULL=ur5 ;;   # native on the UR5 PC: run dirs pulled as UR5_*
   desktop) host=desktop ;;
   *) echo "unknown slot $slot" >&2; exit 2 ;;
 esac

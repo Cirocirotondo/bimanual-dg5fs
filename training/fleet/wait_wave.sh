@@ -2,7 +2,9 @@
 # Waits for a wave's runs to finish, then pulls them. No model involved: run it
 # in the background and let its exit be the one wake-up (CLAUDE.md, rule 2).
 #
-#   training/fleet/wait_wave.sh [--wave M1] tars:m1_fixed_resume tars:m1_adaptive case:m1_fixed ...
+#   training/fleet/wait_wave.sh [--wave M1] tars:m1_fixed_resume tars:m1_adaptive case:m1_fixed ur5:m1_x ...
+#
+# Hosts: tars, case (<host>.inf.ethz.ch) and ur5 (the UR5 PC, ssh alias).
 #
 # With --wave, the pulled runs are then evaluated on the desktop GPU with videos
 # (evaluate_wave.sh) and the wave table goes to training/logs/waves/<wave>.md.
@@ -15,12 +17,13 @@ cd "$(dirname "$0")/../.."
 wave=""
 if [ "${1:-}" = "--wave" ]; then wave="$2"; shift 2; fi
 declare -A done_runs=()
+ssh_host() { case "$1" in ur5) echo ur5 ;; *) echo "$1.inf.ethz.ch" ;; esac; }
 while :; do
   pending=0
   for spec in "$@"; do
     host="${spec%%:*}"; run="${spec#*:}"
     [ -n "${done_runs[$spec]:-}" ] && continue
-    outcome=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "${host}.inf.ethz.ch" \
+    outcome=$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$(ssh_host "${host}")" \
       "d=\$(cat bimanual-dg5fs/training/logs/queue/${run}.rundir 2>/dev/null); \
        d=\${d/\/workspace\/bimanual-dg5fs/bimanual-dg5fs}; cat \"\$d/SUPERVISOR_DONE\" 2>/dev/null" 2>/dev/null \
       | grep '^status=' || true)
@@ -31,7 +34,7 @@ while :; do
 done
 for spec in "$@"; do
   host="${spec%%:*}"; run="${spec#*:}"
-  HOST="${host}.inf.ethz.ch" training/fleet/fleet.sh pull "*_${run}" > /dev/null 2>&1 || echo "pull failed: ${spec}"
+  HOST="$(ssh_host "${host}")" training/fleet/fleet.sh pull "*_${run}" > /dev/null 2>&1 || echo "pull failed: ${spec}"
   echo "${spec}: ${done_runs[$spec]}"
 done
 if [ -n "${wave}" ]; then
