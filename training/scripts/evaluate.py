@@ -21,6 +21,29 @@ when the basin is highest; its error enters the success test with the Object's g
 --video renders the rollout next to the Reference with the MuJoCo Scene
 (bimanual_training/video.py). training/scripts/evaluate_run.py does all of this
 for a run's checkpoint at several start frames.
+
+Grasp recovery (a checkpoint trained with --set recovery_enabled=true, or expanded with
+scripts/expand_checkpoint.py --recovery): --forced-release FRAME[:HAND] opens one Hand
+(left, right; random when omitted) at that Reference frame as a training Forced release
+does, with any Hand loss entering a Recovery (recover_any_loss), and reports what followed:
+the loss and its Re-entry frame, whether the Hand regrasped, the frame the Phases resumed
+at and whether the episode finished the Reference. With --set recovery_table_clearance_m=0.03
+the Table is forbidden during the Recovery (termination reason: table); the basin's bottom rim
+height above the Table is reported at the release and at its lowest during the Recovery.
+
+    ... training/scripts/evaluate.py --stage 2 --reference basin_3 --set object=basin \
+        --checkpoint <model>.pt --start 620 --forced-release 720:left
+
+Step rewind (basin_cube; a checkpoint trained with --set rewind_enabled=true, or expanded with
+scripts/expand_checkpoint.py --rewind): --cube-removal FRAME teleports the cube onto the Table at
+that Reference frame (one where the Reference has the cube in the basin, e.g. while it is lifted)
+as a training removal does, with any cube out allowed to rewind (rewind_any_removal) and the
+training perturbations off, and reports what followed: where the cube came to rest, how long the
+Set-down took, whether its exit was reached, whether the episode then finished the Reference, and
+why it ended early otherwise.
+
+    ... training/scripts/evaluate.py --stage 2 --reference basin_cube_1_lift --set object=basin_cube \
+        --checkpoint <model>.pt --start 1900 --cube-removal 2000
 """
 import os
 
@@ -77,7 +100,11 @@ def load_policy(env, checkpoint, device):
     agent_cfg = handle_deprecated_rsl_rl_cfg(MotionImitationPPORunnerCfg(), metadata.version("rsl-rl-lib"))
     agent_cfg.device = device
     runner = OnPolicyRunner(RslRlVecEnvWrapper(env), agent_cfg.to_dict(), log_dir=None, device=device)
-    runner.load(checkpoint)
+    # A checkpoint expanded to a new observation layout (scripts/expand_checkpoint.py) carries no
+    # optimizer state, as train.py --resume handles too.
+    fresh = torch.load(checkpoint, map_location="cpu", weights_only=False).get("optimizer_state_dict") is None
+    runner.load(checkpoint, load_cfg={"actor": True, "critic": True, "optimizer": False, "iteration": True}
+                if fresh else None)
     return runner.get_inference_policy(device=device)
 
 
@@ -89,9 +116,11 @@ def rollout(env, policy, start):
     """
     from tensordict import TensorDict
 
+    from bimanual_training import limbs
+
     env.cfg.rsi_start_index = int(start)
     observations, _ = env.reset()
-    palm, hand, tips, q, targets, index = [], [], [], [], [], []
+    palm, hand, tips, q, targets, index, steps = [], [], [], [], [], [], []
     has_object = hasattr(env, "object_pose")
     has_joints = bool(getattr(env, "articulated", False))
     has_cube = bool(getattr(env, "extra_objects", None))       # the cube beside the basin
@@ -101,7 +130,21 @@ def rollout(env, policy, start):
     joint_error, joint_q, joint_reference = [], [], []          # per scored step: hinge error, angle, Reference's
     object_joint_q, reference_joint_q = [], []                  # per traced frame, for the video
     reference_q, reference_object = [], []
-    terminated_at = None
+    terminated_at = termination_reason = None
+    # Step rewind: per traced frame the Set-down's state (video), and what followed a removal.
+    has_rewind = getattr(env, "rewind", None) is not None
+    setdown_trace, setdown_steps_trace, rewound_trace, cube_rest_trace = [], [], [], []
+    rewind = {"removal_frame": None, "cube_rest_position_m": None, "setdown_entered": False, "setdown_steps": 0,
+              "exit_reached": False, "exit_at_step": None, "cube_lost": False, "setdown_timeout": False}
+    # Grasp recovery: per traced frame the lost bits, each Hand's Phase and the Grip points (video),
+    # and what followed a Forced release.
+    has_recovery = getattr(env, "recovery", None) is not None
+    lost_trace, limb_index, grip_points, recovering, releasing = [], [], [], [], []
+    recovery = {"release_frame": None, "release_hand": None, "release_end_distance_m": None,
+                "lost_hand": None, "lost_at_frame": None,
+                "reentry_frame": None, "regrasped": False, "resumed_at_frame": None, "recovery_steps": 0,
+                "hand_lost_termination": False, "recovery_timeout": False, "table_termination": False,
+                "rim_clearance_at_release_m": None, "rim_clearance_min_in_recovery_m": None}
     # no_grad, not inference_mode: inference tensors left in the environment's
     # buffers would stop a later checkpoint's runner from initialising.
     with torch.no_grad():
@@ -124,6 +167,44 @@ def rollout(env, policy, start):
                                     ("height", "cube_height_m"), ("above", "cube_above_basin_m"),
                                     ("distance", "cube_basin_distance_m"), ("basin_height", "object_height_m")):
                     cube[key].append(float(metrics[metric][0]))
+            if has_recovery:
+                state = {key: value[0] for key, value in extras["recovery"].items()}
+                frame = int(extras["reference_index"][0])
+                if bool(state["releasing"]) and recovery["release_frame"] is None:
+                    recovery["release_frame"] = frame
+                    recovery["release_hand"] = limbs.SIDES[int(state["release_hand"])]
+                    recovery["rim_clearance_at_release_m"] = float(state["rim_clearance"])
+                if float(state["release_end_distance"]) >= 0.0 and recovery["release_end_distance_m"] is None:
+                    recovery["release_end_distance_m"] = float(state["release_end_distance"])
+                    recovery["release_end_tilt_rad"] = basin_tilt(env, frame)
+                if bool(state["in_recovery"]) and recovery["lost_hand"] is None:
+                    lost = int(state["lost"].long().argmax())
+                    recovery.update(lost_hand=limbs.SIDES[lost], lost_at_frame=frame,
+                                    reentry_frame=int(state["limb_index"][lost]))
+                recovery["regrasped"] |= bool(state["regained"].any()) or bool(state["resumed"])
+                if bool(state["resumed"]) and recovery["resumed_at_frame"] is None:
+                    recovery["resumed_at_frame"] = frame
+                recovery["recovery_steps"] += int(state["in_recovery"])
+                if bool(state["in_recovery"]) or bool(state["table"]):
+                    clearance = float(state["rim_clearance"])
+                    lowest = recovery["rim_clearance_min_in_recovery_m"]
+                    recovery["rim_clearance_min_in_recovery_m"] = clearance if lowest is None else min(lowest, clearance)
+                recovery["table_termination"] |= bool(state["table"])
+                recovery["hand_lost_termination"] |= bool(state["hand_lost"])
+                recovery["recovery_timeout"] |= bool(state["recovery_timeout"])
+            if has_rewind:
+                state = {key: value[0] for key, value in extras["rewind"].items()}
+                if int(state["removed_at"]) >= 0 and rewind["removal_frame"] is None:
+                    rewind["removal_frame"] = int(state["removed_at"])
+                if bool(state["entered"]) and not rewind["setdown_entered"]:
+                    rewind["setdown_entered"] = True
+                    rewind["cube_rest_position_m"] = [round(float(v), 4) for v in state["cube_rest"]]
+                rewind["setdown_steps"] = int(state["setdown_steps"])
+                if bool(state["exited_now"]):
+                    rewind["exit_reached"] = True
+                    rewind["exit_at_step"] = int(env.episode_length_buf[0])
+                rewind["cube_lost"] |= bool(state["cube_lost"])
+                rewind["setdown_timeout"] |= bool(state["setdown_timeout"])
             if has_joints:
                 scored = int(extras["reference_index"][0])
                 joint_error.append(float(metrics["object_joint_error_rad"][0]))
@@ -131,6 +212,7 @@ def rollout(env, policy, start):
                 joint_reference.append(float(env.reference.object_joint_q[scored, 0]))
             if bool(early[0]):
                 terminated_at = int(extras["reference_index"][0])
+                termination_reason = ending(extras)
                 break
             if bool(timeout[0]):
                 break
@@ -153,6 +235,21 @@ def rollout(env, policy, start):
                 object_joint_q.append(env.object_joint_q()[0].cpu().numpy())
                 reference_joint_q.append(env.ref("object_joint_q", frame, env_ids=frame.new_zeros(1))[0].cpu().numpy())
             index.append(int(env.reference_index[0]))
+            # The episode's steps so far (the Phase stands still in a Recovery; the steps do not).
+            steps.append(int(env.episode_length_buf[0]))
+            if has_recovery:
+                state = extras["recovery"]
+                lost_trace.append(state["lost"][0].cpu().numpy())
+                limb_index.append(state["limb_index"][0].cpu().numpy())
+                grip_points.append(state["grip_points"][0].cpu().numpy())
+                recovering.append(bool(state["in_recovery"][0]))
+                releasing.append(bool(state["releasing"][0]))
+            if has_rewind:
+                state = extras["rewind"]
+                setdown_trace.append(bool(state["setdown"][0]))
+                setdown_steps_trace.append(int(state["setdown_steps"][0]))
+                rewound_trace.append(bool(state["rewound"][0]))
+                cube_rest_trace.append(state["cube_rest"][0].cpu().numpy() if bool(state["entered"][0]) else None)
     palm, hand, tips = np.array(palm), np.array(hand), np.array(tips)
     span = env.reference.last_index - int(start)
     result = {
@@ -160,6 +257,7 @@ def rollout(env, policy, start):
         "frames_tracked": len(palm),
         "frames_to_track": span,
         "terminated_at": terminated_at,
+        "termination_reason": termination_reason,
         "palm_mean_m": float(palm.mean()), "palm_max_m": float(palm.max()),
         "hand_rms_mean_rad": float(hand.mean()), "hand_rms_max_rad": float(hand.max()),
         "fingertip_mean_m": float(tips.mean()), "fingertip_max_m": float(tips.max()),
@@ -201,6 +299,15 @@ def rollout(env, policy, start):
         # The cube is tracked like the Object, with the same gates.
         result["success"] = bool(result["success"] and result["cube_mean_m"] < OBJECT_MEAN_SUCCESS_M
                                  and result["cube_max_m"] < OBJECT_MAX_SUCCESS_M)
+    if has_rewind:
+        rewind["setdown_time_s"] = rewind["setdown_steps"] * env.step_dt
+        rewind["finished"] = bool(terminated_at is None)
+        rewind["termination_reason"] = termination_reason
+        result["rewind"] = rewind
+    if has_recovery:
+        recovery["finished"] = bool(terminated_at is None and len(palm) >= span)
+        recovery["termination_reason"] = termination_reason
+        result["recovery"] = recovery
     # Vibration of the joints, of the targets sent to the drives, and of the
     # Reference over the same frames: the policy should be no shakier than the demo.
     dt = env.step_dt
@@ -209,12 +316,24 @@ def rollout(env, policy, start):
     result["smoothness"] = {"joints": smoothness(np.array(q), dt), "targets": smoothness(np.array(targets), dt),
                             "reference": smoothness(followed, dt)}
     trace = {"q": np.array(q), "reference_index": np.array(index), "palm_m": palm[:len(q)], "hand_rad": hand[:len(q)],
+             "step": np.array(steps), "step_dt": float(dt),
              "object_pose": np.array(object_pose) if has_object else None,
              "reference_q": np.array(reference_q), "reference_object": np.array(reference_object) if has_object else None,
              "object_joint_q": np.array(object_joint_q) if has_joints else None,
              "reference_object_joint_q": np.array(reference_joint_q) if has_joints else None,
              "cube_pose": np.array(cube_pose) if has_cube else None,
              "reference_cube": np.array(reference_cube) if has_cube else None}
+    if has_rewind:
+        trace.update({"setdown": np.array(setdown_trace), "setdown_steps": np.array(setdown_steps_trace),
+                      "rewound": np.array(rewound_trace), "cube_rest": cube_rest_trace,
+                      # The Set-down's targets: the Reference's first frame.
+                      "setdown_reference_q": env.reference.q[0].cpu().numpy(),
+                      "setdown_reference_object": env.reference.object_pose[0].cpu().numpy(),
+                      "setdown_palm_targets": env.reference.palm_position[0].cpu().numpy()})
+    if has_recovery:
+        trace.update({"lost": np.array(lost_trace), "limb_index": np.array(limb_index),
+                      "grip_points": np.array(grip_points), "in_recovery": np.array(recovering),
+                      "releasing": np.array(releasing)})
     if hasattr(env, "placement"):
         import math
 
@@ -257,7 +376,7 @@ def cube_scores(env, cube):
 
 def report(result, last_index):
     if result["terminated_at"] is not None:
-        print(f"early termination at frame {result['terminated_at']} of {last_index}")
+        print(f"early termination at frame {result['terminated_at']} of {last_index} ({result['termination_reason']})")
     print(f"frames tracked: {result['frames_tracked']} / {result['frames_to_track']}")
     print(f"Hand-base position error: mean {100 * result['palm_mean_m']:.2f} cm, "
           f"max {100 * result['palm_max_m']:.2f} cm")
@@ -297,7 +416,107 @@ def report(result, last_index):
               f"Reference {r['hand_acc_rms']:.2f} rad/s^2")
         print(f"hand power > {HIGH_FREQUENCY_HZ:.0f} Hz:       joints {j['hand_hf']:.1%}, targets {t['hand_hf']:.1%}, "
               f"Reference {r['hand_hf']:.1%}")
+    if "recovery" in result:
+        print(recovery_line(result["recovery"]))
+    if "rewind" in result:
+        print(rewind_line(result["rewind"]))
     print("SUCCESS" if result["success"] else "not yet")
+
+
+def basin_tilt(env, frame):
+    """The angle [rad] between env 0's Object up axis and the Reference's at ``frame`` (the tilt
+    the Recovery's resume test reads)."""
+    from bimanual_training.rotations import normalize_canonical_quaternion, quat_rotate
+
+    _, quat = env.object_pose()
+    index = torch.tensor([frame], device=quat.device)
+    reference = env.ref("object_pose", index, env_ids=index.new_zeros(1))[0, 3:7]
+    up = torch.tensor([0.0, 0.0, 1.0], device=quat.device)
+    cos = (quat_rotate(quat[0], up) * quat_rotate(normalize_canonical_quaternion(reference), up)).sum()
+    return float(torch.acos(cos.clamp(-1.0, 1.0)))
+
+
+def recovery_line(recovery):
+    """One line on what followed a Forced release (rollout()'s ``result["recovery"]``)."""
+    r = recovery
+    if r["release_frame"] is None:
+        text = "no Forced release"
+    else:
+        text = f"Forced release of the {r['release_hand']} Hand at frame {r['release_frame']}"
+        if r.get("rim_clearance_at_release_m") is not None:
+            text += f" (the basin's rim {100 * r['rim_clearance_at_release_m']:.1f} cm above the Table)"
+        if r.get("release_end_distance_m") is not None:
+            text += f" (its Grip point {100 * r['release_end_distance_m']:.1f} cm away at the end"
+            if r.get("release_end_tilt_rad") is not None:
+                text += f", the basin tilted {np.degrees(r['release_end_tilt_rad']):.0f} deg"
+            text += ")"
+    if r["lost_hand"] is None:
+        text += ": no Hand loss"
+    else:
+        text += (f": {r['lost_hand']} Hand lost at frame {r['lost_at_frame']}, Re-entry frame {r['reentry_frame']}, "
+                 f"{'regrasped' if r['regrasped'] else 'not regrasped'}, "
+                 + (f"resumed at frame {r['resumed_at_frame']}" if r["resumed_at_frame"] is not None else "not resumed")
+                 + f" after {r['recovery_steps']} steps")
+        if r.get("rim_clearance_min_in_recovery_m") is not None:
+            text += f", the rim at least {100 * r['rim_clearance_min_in_recovery_m']:.1f} cm above the Table"
+    end = ("finished the Reference" if r["finished"] else
+           f"early termination ({r['termination_reason']})" if r.get("termination_reason") else "reached the end")
+    return f"recovery: {text}; {end}"
+
+
+def rewind_line(rewind):
+    """One line on what followed a cube removal (rollout()'s ``result["rewind"]``)."""
+    r = rewind
+    if r["removal_frame"] is None:
+        text = "no cube removal"
+    else:
+        text = f"cube out at frame {r['removal_frame']}"
+    if r["setdown_entered"]:
+        rest = ", ".join(f"{100 * v:.1f}" for v in r["cube_rest_position_m"])
+        text += (f", at rest at ({rest}) cm; Set-down {r['setdown_time_s']:.2f} s, "
+                 + (f"exit reached at step {r['exit_at_step']}" if r["exit_reached"] else "exit not reached"))
+    elif r["removal_frame"] is not None:
+        text += ", no Set-down"
+    end = ("finished the Reference" if r["finished"] else
+           f"early termination ({r['termination_reason']})" if r.get("termination_reason") else "reached the end")
+    return f"rewind: {text}; {end}"
+
+
+def ending(extras):
+    """Why the episode of env 0 ended early this step: palm, hand joint, object (held Grip point in a
+    Recovery), hand_lost, recovery timeout, table (recovery_table_clearance_m) or non-finite, joined
+    when several."""
+    reasons = []
+    recovery = extras.get("recovery")
+    rewind = extras.get("rewind")
+    for name, ended in extras.get("terminations", {}).items():
+        if not bool(ended[0]):
+            continue
+        if name == "stage" and rewind is not None:
+            reasons += [label for key, label in (("cube_lost", "cube_lost"), ("setdown_timeout", "setdown_timeout"))
+                        if bool(rewind[key][0])]
+        elif name == "stage" and recovery is not None:
+            reasons += [label for key, label in (("hand_lost", "hand_lost"), ("recovery_timeout", "recovery timeout"),
+                                                 ("table", "table")) if bool(recovery.get(key, [False])[0])]
+        elif name == "object" and recovery is not None and bool(recovery["in_recovery"][0]):
+            reasons.append("held Grip point")
+        else:
+            reasons.append(name.replace("_", " "))
+    return ", ".join(reasons) or None
+
+
+def forced_release_settings(spec):
+    """``FRAME[:HAND]`` -> the environment settings of an evaluation Forced release."""
+    frame, _, hand = spec.partition(":")
+    if hand and hand not in ("left", "right"):
+        raise SystemExit(f"--forced-release {spec}: the Hand is left or right")
+    return {"recovery_enabled": True, "recovery_recover_any_loss": True, "recovery_forced_release_frame": int(frame),
+            "recovery_forced_release_hand": hand or None}
+
+
+def cube_removal_settings(frame):
+    """The environment settings of an evaluation cube removal at Reference frame ``frame``."""
+    return {"rewind_enabled": True, "rewind_any_removal": True, "rewind_removal_frame": int(frame)}
 
 
 def main():
@@ -311,10 +530,21 @@ def main():
     parser.add_argument("--json", default=None, help="write the scores to this file")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="override an environment setting as train.py does, e.g. --set object=basin (repeatable)")
+    parser.add_argument("--forced-release", default=None, metavar="FRAME[:HAND]",
+                        help="grasp recovery: open the left or right (default random) Hand at this frame and "
+                             "report the Recovery (needs a checkpoint with recovery observations)")
+    parser.add_argument("--cube-removal", type=int, default=None, metavar="FRAME",
+                        help="Step rewind (basin_cube): teleport the cube onto the Table at this frame and report "
+                             "the Set-down and the rewind (needs a checkpoint with the Set-down bit)")
     args = parser.parse_args()
     args.num_envs = 1
 
-    env, stack = make_env(args, **parse_settings(args.set), rsi_start_index=args.start)
+    settings = parse_settings(args.set)
+    if args.forced_release:
+        settings.update(forced_release_settings(args.forced_release))
+    if args.cube_removal is not None:
+        settings.update(cube_removal_settings(args.cube_removal))
+    env, stack = make_env(args, **settings, rsi_start_index=args.start)
     try:
         policy = None if args.replay else load_policy(env, args.checkpoint, args.device)
         result, trace = rollout(env, policy, args.start)

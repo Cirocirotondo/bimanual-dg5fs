@@ -16,6 +16,25 @@ rollout amplifies that: the same checkpoint from frame 0 measured 2.01 and
         training/logs/motion_imitation/<run> [<run> ...] [--starts 0 300 500 700] [--checkpoint model_5999.pt]
 
 The environment is built once and reused for every run and start frame.
+
+Grasp recovery: a run trained with recovery_enabled is evaluated with its recovery settings
+and any Hand loss entering a Recovery (recover_any_loss). --forced-release FRAME [FRAME ...]
+adds, for each frame and each Hand, --repeats rollouts that start --release-lead frames
+before it and open that Hand there (scripts/evaluate.py --forced-release), with a short
+table of what followed in <run dir>/eval/<checkpoint stem>/forced_release.md (and .json,
+and a video per frame and Hand unless --no-video). It forces recovery_enabled on, so a
+checkpoint expanded with scripts/expand_checkpoint.py --recovery can be swept zero-shot.
+--set KEY=VALUE (repeatable) overrides an environment setting over the run's (e.g. --set
+recovery_release_steps=30); --tag NAME writes the sweep to <run dir>/eval/<checkpoint stem>/forced_<NAME>/
+instead, so sweeps with different settings stay apart.
+
+Step rewind (basin_cube): a run trained with rewind_enabled is evaluated with its rewind settings
+and any cube out allowed to rewind (rewind_any_removal). --cube-removal FRAME [FRAME ...] adds, for
+each frame, --repeats rollouts that start --release-lead frames before it and teleport the cube onto
+the Table there (scripts/evaluate.py --cube-removal), with a short table of what followed in
+<run dir>/eval/<checkpoint stem>/cube_removal.md (and .json, and a video per frame unless
+--no-video); --cube-removal-only skips the --starts rollouts. It forces rewind_enabled on, so a
+checkpoint expanded with scripts/expand_checkpoint.py --rewind can be swept zero-shot.
 """
 import os
 
@@ -30,9 +49,9 @@ from pathlib import Path  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluate import load_policy, rollout  # noqa: E402
+from evaluate import load_policy, recovery_line, rewind_line, rollout  # noqa: E402
 
-from bimanual_training.launch import add_env_arguments, make_env  # noqa: E402
+from bimanual_training.launch import add_env_arguments, make_env, parse_settings  # noqa: E402
 
 
 def short_name(run):
@@ -86,6 +105,31 @@ def run_terminations(run_dir):
     config = run_dir / "config.json"
     env = json.loads(config.read_text())["env"] if config.is_file() else {}
     return {key: env[key] for key in TERMINATION_SETTINGS if key in env}
+
+
+def run_recovery(run_dir):
+    """``{setting: value}`` of the run's grasp recovery settings (recovery_*; empty when it trained
+    without), with any Hand loss entering a Recovery as evaluation wants and no Forced release of its own."""
+    config = run_dir / "config.json"
+    env = json.loads(config.read_text())["env"] if config.is_file() else {}
+    if not env.get("recovery_enabled"):
+        return {}
+    settings = {key: value for key, value in env.items() if key.startswith("recovery_")}
+    settings.update(recovery_recover_any_loss=True, recovery_forced_release_frame=None,
+                    recovery_forced_release_hand=None)
+    return settings
+
+
+def run_rewind(run_dir):
+    """``{setting: value}`` of the run's Step rewind settings (rewind_*; empty when it trained without),
+    with any cube out allowed to rewind as evaluation wants and no removal of its own."""
+    config = run_dir / "config.json"
+    env = json.loads(config.read_text())["env"] if config.is_file() else {}
+    if not env.get("rewind_enabled"):
+        return {}
+    settings = {key: value for key, value in env.items() if key.startswith("rewind_")}
+    settings.update(rewind_any_removal=True, rewind_removal_frame=None)
+    return settings
 
 
 def run_object(run_dir):
@@ -235,6 +279,130 @@ def evaluate_start(env, policy, run_dir, checkpoint, out, args, repeats, start, 
     return summary
 
 
+def evaluate_forced_releases(env, policy, run_dir, checkpoint, out, args, repeats):
+    """Grasp recovery: a Forced release of each Hand at each of --forced-release's frames, from
+    --release-lead frames before it; forced_release.json / .md and a video per frame and Hand."""
+    rows = []
+    for frame in args.forced_release:
+        for hand in ("left", "right"):
+            env.cfg.recovery_forced_release_frame = int(frame)
+            env.cfg.recovery_forced_release_hand = hand
+            start = max(0, int(frame) - args.release_lead)
+            runs = [rollout(env, policy, start) for _ in range(repeats)]
+            outcomes = [result["recovery"] for result, _ in runs]
+            resumed = [o["resumed_at_frame"] for o in outcomes if o["resumed_at_frame"] is not None]
+            row = {
+                "frame": int(frame), "hand": hand, "start": start, "repeats": repeats,
+                "losses": sum(o["lost_hand"] is not None for o in outcomes),
+                "regrasped": sum(o["regrasped"] for o in outcomes),
+                "resumed": len(resumed),
+                "resumed_at_median": float(np.median(resumed)) if resumed else None,
+                "finished": sum(o["finished"] for o in outcomes),
+                "hand_lost_terminations": sum(o["hand_lost_termination"] for o in outcomes),
+                "recovery_timeouts": sum(o["recovery_timeout"] for o in outcomes),
+                # recovery_table_clearance_m: the basin's rim below it during the Recovery.
+                "table_terminations": sum(o.get("table_termination", False) for o in outcomes),
+                "rim_at_release_cm": [round(100 * o["rim_clearance_at_release_m"], 1) for o in outcomes
+                                      if o.get("rim_clearance_at_release_m") is not None],
+                "rim_min_in_recovery_cm": [round(100 * o["rim_clearance_min_in_recovery_m"], 1) for o in outcomes
+                                           if o.get("rim_clearance_min_in_recovery_m") is not None],
+                "reentry_frames": [o["reentry_frame"] for o in outcomes if o["reentry_frame"] is not None],
+                "ended_by": [o["termination_reason"] for o in outcomes if o.get("termination_reason")],
+                "release_end_distance_cm": [round(100 * o["release_end_distance_m"], 1) for o in outcomes
+                                            if o.get("release_end_distance_m") is not None],
+                "release_end_tilt_deg": [round(float(np.degrees(o["release_end_tilt_rad"])), 1) for o in outcomes
+                                         if o.get("release_end_tilt_rad") is not None],
+                "rollouts": [result for result, _ in runs],
+            }
+            rows.append(row)
+            print(f"-- Forced release {hand} at {frame} (from {start}): " + recovery_line(outcomes[0])
+                  + f" [{row['losses']}/{repeats} losses, {row['resumed']} resumed, {row['finished']} finished]", flush=True)
+            if not args.no_video:
+                from bimanual_training.video import drawn_object, write_rollout_video
+
+                result, trace = runs[0]
+                write_rollout_video(str(out / f"forced_release_{frame}_{hand}.mp4"), trace, env.reference,
+                                    f"{short_name(run_dir.name)} / {checkpoint.stem}, release {hand} @ {frame}",
+                                    result, object_name=drawn_object(env.cfg))
+    env.cfg.recovery_forced_release_frame = None
+    env.cfg.recovery_forced_release_hand = None
+    (out / "forced_release.json").write_text(json.dumps(rows, indent=2))
+    lines = [f"# {run_dir.name} / {checkpoint.name}: Forced releases", "",
+             *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
+             f"Each row: {repeats} deterministic rollouts from {args.release_lead} frames before the release, any Hand",
+             "loss entering a Recovery. Counts over the rollouts; resumed at: median frame the Phases resumed at.",
+             "Basin rim: its bottom rim's lowest point above the Table top, at the release and lowest in the",
+             "Recovery; table: episodes ended by recovery_table_clearance_m.", "",
+             "| release frame | Hand | Grip point at release end [cm] | basin tilt then [deg] | losses | regrasped "
+             "| resumed | resumed at | finished | hand_lost | budget out | table | basin rim at release / lowest in "
+             "Recovery [cm] | Re-entry frames | early terminations |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        at = f"{r['resumed_at_median']:.0f}" if r["resumed_at_median"] is not None else "-"
+        lines.append(f"| {r['frame']} | {r['hand']} | {', '.join(str(d) for d in r['release_end_distance_cm']) or '-'} "
+                     f"| {', '.join(str(d) for d in r['release_end_tilt_deg']) or '-'} | {r['losses']}/{r['repeats']} | {r['regrasped']} | {r['resumed']} | "
+                     f"{at} | {r['finished']} | {r['hand_lost_terminations']} | {r['recovery_timeouts']} | "
+                     f"{r['table_terminations']} | {', '.join(str(d) for d in r['rim_at_release_cm']) or '-'} / "
+                     f"{', '.join(str(d) for d in r['rim_min_in_recovery_cm']) or '-'} | "
+                     f"{', '.join(str(f) for f in r['reentry_frames']) or '-'} | {'; '.join(r['ended_by']) or '-'} |")
+    (out / "forced_release.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    return rows
+
+
+def evaluate_cube_removals(env, policy, run_dir, checkpoint, out, args, repeats):
+    """Step rewind: the cube teleported onto the Table at each of --cube-removal's frames, from
+    --release-lead frames before it; cube_removal.json / .md and a video per frame."""
+    rows = []
+    for frame in args.cube_removal:
+        env.cfg.rewind_removal_frame = int(frame)
+        start = max(0, int(frame) - args.release_lead)
+        runs = [rollout(env, policy, start) for _ in range(repeats)]
+        outcomes = [result["rewind"] for result, _ in runs]
+        times = [o["setdown_time_s"] for o in outcomes if o["setdown_entered"]]
+        row = {
+            "frame": int(frame), "start": start, "repeats": repeats,
+            "removals": sum(o["removal_frame"] is not None for o in outcomes),
+            "setdowns": sum(o["setdown_entered"] for o in outcomes),
+            "cube_rest_cm": [[round(100 * v, 1) for v in o["cube_rest_position_m"]] for o in outcomes
+                             if o["cube_rest_position_m"] is not None],
+            "setdown_time_s": [round(t, 2) for t in times],
+            "exits": sum(o["exit_reached"] for o in outcomes),
+            "finished": sum(o["finished"] for o in outcomes),
+            "ended_by": [o["termination_reason"] for o in outcomes if o.get("termination_reason")],
+            "rollouts": [result for result, _ in runs],
+        }
+        rows.append(row)
+        print(f"-- cube removal at {frame} (from {start}): " + rewind_line(outcomes[0])
+              + f" [{row['setdowns']}/{repeats} Set-downs, {row['exits']} exits, {row['finished']} finished]", flush=True)
+        if not args.no_video:
+            from bimanual_training.video import drawn_object, write_rollout_video
+
+            result, trace = runs[0]
+            write_rollout_video(str(out / f"cube_removal_{frame}.mp4"), trace, env.reference,
+                                f"{short_name(run_dir.name)} / {checkpoint.stem}, cube removed @ {frame}",
+                                result, object_name=drawn_object(env.cfg))
+    env.cfg.rewind_removal_frame = None
+    (out / "cube_removal.json").write_text(json.dumps(rows, indent=2))
+    lines = [f"# {run_dir.name} / {checkpoint.name}: cube removals (Step rewind)", "",
+             *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
+             f"Each row: {repeats} deterministic rollouts from {args.release_lead} frames before the removal (the cube",
+             "teleported onto the Table), any cube out allowed to rewind. Counts over the rollouts; cube at rest:",
+             "where the Set-down started (x, y, z); Set-down: its duration; exit: the basin and the Hands back at the",
+             "first frame (the Phase returns to 0); finished: the Reference's end reached after it.", "",
+             "| removal frame | start | removals | cube at rest [cm] | Set-downs | Set-down [s] | exits | finished "
+             "| early terminations |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        rest = "; ".join(", ".join(str(v) for v in p) for p in r["cube_rest_cm"]) or "-"
+        lines.append(f"| {r['frame']} | {r['start']} | {r['removals']}/{r['repeats']} | {rest} | {r['setdowns']} | "
+                     f"{', '.join(str(t) for t in r['setdown_time_s']) or '-'} | {r['exits']} | {r['finished']} | "
+                     f"{'; '.join(r['ended_by']) or '-'} |")
+    (out / "cube_removal.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    return rows
+
+
 def evaluate_placements(env, policy, run_dir, checkpoint, out, args, repeats):
     """Stage 3: from frame 0 at the Demonstration's placement and at spread bank entries.
 
@@ -269,6 +437,23 @@ def main():
     parser.add_argument("--placements", type=int, default=6,
                         help="stage 3: bank entries spread over the bank, besides the Demonstration's")
     parser.add_argument("--no-video", action="store_true")
+    parser.add_argument("--forced-release", type=int, nargs="+", default=None, metavar="FRAME",
+                        help="grasp recovery: also sweep a Forced release of each Hand at these frames (e.g. 720 800 900)")
+    parser.add_argument("--release-lead", type=int, default=100,
+                        help="--forced-release (--cube-removal) rollouts start this many frames before the release "
+                             "(removal)")
+    parser.add_argument("--forced-release-only", action="store_true",
+                        help="skip the --starts rollouts, only the --forced-release sweep")
+    parser.add_argument("--cube-removal", type=int, nargs="+", default=None, metavar="FRAME",
+                        help="Step rewind: also sweep a cube removal at these frames (e.g. 2000 2100), each from "
+                             "--release-lead frames before it")
+    parser.add_argument("--cube-removal-only", action="store_true",
+                        help="skip the --starts rollouts, only the --cube-removal sweep")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                        help="override an environment setting over the run's, e.g. --set recovery_release_steps=30 "
+                             "(repeatable)")
+    parser.add_argument("--tag", default=None,
+                        help="write the --forced-release sweep to eval/<checkpoint stem>/forced_<TAG>/")
     args = parser.parse_args()
     args.num_envs = 1
     if args.reference is None:
@@ -287,6 +472,28 @@ def main():
         raise SystemExit(f"runs with different termination settings {terminations}: evaluate them separately")
     terminations = json.loads(terminations.pop())
     print(f"termination settings as trained: {terminations}", flush=True)
+    recoveries = {json.dumps(run_recovery(run), sort_keys=True) for run in args.runs}
+    if len(recoveries) > 1:
+        raise SystemExit(f"runs with different grasp recovery settings {recoveries}: evaluate them separately")
+    recovery = json.loads(recoveries.pop())
+    if args.forced_release:
+        recovery.update(recovery_enabled=True, recovery_recover_any_loss=True)
+    if recovery.get("recovery_enabled"):
+        print(f"grasp recovery settings: {recovery}", flush=True)
+        terminations.update(recovery)
+    rewinds = {json.dumps(run_rewind(run), sort_keys=True) for run in args.runs}
+    if len(rewinds) > 1:
+        raise SystemExit(f"runs with different Step rewind settings {rewinds}: evaluate them separately")
+    rewind = json.loads(rewinds.pop())
+    if args.cube_removal:
+        rewind.update(rewind_enabled=True, rewind_any_removal=True, rewind_removal_frame=None)
+    if rewind.get("rewind_enabled"):
+        print(f"Step rewind settings: {rewind}", flush=True)
+        terminations.update(rewind)
+    if args.set:
+        overrides = parse_settings(args.set)
+        print(f"overrides: {overrides}", flush=True)
+        terminations.update(overrides)
     if args.stage == 3:
         settings = {(cfg.get("bank"), bool(cfg.get("observe_placement", False)), bool(cfg.get("canonical_frame", False)))
                     for cfg in (json.loads((run / "config.json").read_text())["env"] for run in args.runs)}
@@ -312,10 +519,19 @@ def main():
             aggregates = []
             if args.stage == 3:
                 aggregates = evaluate_placements(env, policy, run_dir, checkpoint, out, args, repeats)
-            else:
+            elif not (args.forced_release_only or args.cube_removal_only):
                 for start in args.starts:
                     aggregates.append(evaluate_start(env, policy, run_dir, checkpoint, out, args, repeats, start))
-            (out / "summary.md").write_text(summary_table(run_dir, checkpoint, aggregates))
+            if aggregates:
+                (out / "summary.md").write_text(summary_table(run_dir, checkpoint, aggregates))
+            if args.forced_release:
+                sweep = out / f"forced_{args.tag}" if args.tag else out
+                sweep.mkdir(parents=True, exist_ok=True)
+                evaluate_forced_releases(env, policy, run_dir, checkpoint, sweep, args, repeats)
+            if args.cube_removal:
+                sweep = out / f"removal_{args.tag}" if args.tag else out
+                sweep.mkdir(parents=True, exist_ok=True)
+                evaluate_cube_removals(env, policy, run_dir, checkpoint, sweep, args, repeats)
             print(f"results: {out}", flush=True)
     finally:
         env.close()

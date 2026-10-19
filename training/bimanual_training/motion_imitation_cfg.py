@@ -31,19 +31,34 @@ OBJECT_OBSERVATIONS_PER_LIMB = 3 + 6
 # Limb, the points the fingers lift it by in the Hand-base frame: the book's cover fore-edge
 # midpoint; the bag's two short ends (the tips of its rounded ends, or its seams).
 GRIP_OBSERVATIONS_PER_LIMB = 3
-GRIP_POINTS = {"book": 1, "bag": 2, "bag_sealed": 2}
+# The rigid basin has Grip points too, its two grip bars (one per Hand, the left Hand's first); they
+# are observed only with grasp recovery (below), not in the articulated Objects' layout.
+GRIP_POINTS = {"book": 1, "bag": 2, "bag_sealed": 2, "basin": 2}
 # A Scene with extra free bodies (scene.EXTRA_OBJECTS: the cube beside the basin) appends,
 # last, per extra body and Limb its centre and 6D orientation in the Hand-base frame.
 EXTRA_OBJECT_OBSERVATIONS_PER_LIMB = 3 + 6
+# Grasp recovery (recovery_enabled) appends, very last, per Limb: its own Grip point in its
+# Hand-base frame (3), its lost bit (1) and its own Phase (1), which differs from the observed
+# Phase only for the lost Hand of a Recovery.
+RECOVERY_OBSERVATIONS_PER_LIMB = 3 + 1 + 1
+# The Step rewind (rewind_enabled, basin_cube) appends, very last, one value for both Limbs: the
+# Set-down bit (1 while a Set-down is in progress).
+REWIND_OBSERVATIONS = 1
 
 
-def object_observation_space(object_name):
-    """Training stage 2's observation size with the Object ``object_name`` (bimanual_dg5fs.scene.OBJECTS)."""
+def object_observation_space(object_name, recovery_enabled=False, rewind_enabled=False):
+    """Training stage 2's observation size with the Object ``object_name`` (bimanual_dg5fs.scene.OBJECTS),
+    with grasp recovery's observations when ``recovery_enabled`` and the Step rewind's when
+    ``rewind_enabled``."""
     size = 2 * OBSERVATIONS_PER_LIMB + 1 + 2 * OBJECT_OBSERVATIONS_PER_LIMB
     joints = len(scene.OBJECT_JOINTS[object_name])
     if joints:
         size += 2 * joints + 2 * GRIP_OBSERVATIONS_PER_LIMB * GRIP_POINTS[object_name]
     size += 2 * EXTRA_OBJECT_OBSERVATIONS_PER_LIMB * len(scene.EXTRA_OBJECTS.get(object_name, ()))
+    if recovery_enabled:
+        size += 2 * RECOVERY_OBSERVATIONS_PER_LIMB
+    if rewind_enabled:
+        size += REWIND_OBSERVATIONS
     return size
 
 
@@ -128,6 +143,11 @@ class BimanualMotionImitationEnvCfg(DirectRLEnvCfg):
     rsi_start_probability: float = 0.2
     # Not None: every episode starts at this frame instead (evaluation).
     rsi_start_index: int | None = None
+    # The observed Phase is reference_index / phase_last_index. None: the Reference's last index, unless
+    # its sidecar has phase_last_index_of_source (a Reference cut short by scripts/truncate_reference.py
+    # keeps its source's Phase mapping, so a policy trained on the source sees the same Phase at each
+    # frame); the environment writes the value it uses back here.
+    phase_last_index: int | None = None
 
     # --- actions (simtoolreal_newton control) ---------------------------------
     # Hand-base twist in the world frame, at |action| = 1, saturated keeping its direction.
@@ -199,6 +219,9 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     centre and 6D orientation in each Hand-base frame (18) come last: 241.
     The bag (bag, bag_sealed) appends its 10 joints' angles and velocities (20)
     and per Limb its two short ends in the Hand-base frame (12): 255.
+    Grasp recovery (recovery_enabled, basin only) appends, last, per Limb its own
+    Grip point in its Hand-base frame, its lost bit and its own Phase (10): 233.
+    The Step rewind (rewind_enabled, basin_cube only) appends, last, the Set-down bit (1): 242.
     """
 
     stage: int = 2
@@ -270,6 +293,146 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     # The bags' contact budget per world (replaces the solver's nconmax for "bag" and "bag_sealed";
     # njmax stays): measured below.
     bag_nconmax: int = 256
+
+    # --- grasp recovery (docs/adr/0003-recovery-per-hand-phase.md; basin only) -------------
+    # Off, nothing below is used and the environment behaves as without it. On, each Hand has
+    # its own Phase (CONTEXT.md: Hand loss, Forced release, Failure-state initialization,
+    # Recovery, Re-entry frame) and the observations grow (RECOVERY_OBSERVATIONS_PER_LIMB).
+    recovery_enabled: bool = False
+    # Hand loss, per Hand, on geometry alone: the distance between the Hand's grip reference (a
+    # fixed point in its Hand-base frame: where its Grip point sits on average while the Reference
+    # lifts the Object) and its Grip point. Lost after lost_steps steps beyond lost_distance_m
+    # while the Reference says the Hand holds; back after regained_steps steps within
+    # regained_distance_m.
+    recovery_lost_distance_m: float = 0.08
+    recovery_lost_steps: int = 5
+    recovery_regained_distance_m: float = 0.05
+    recovery_regained_steps: int = 5
+    # The frames a Hand holds the Object in the Reference; None: detected from the Reference
+    # (the longest run of frames with the Hand more than half closed and its Grip point within
+    # regained_distance_m of its grip reference), ending at the latest when the Object is back
+    # down (the end of its lift, 2 cm above its start), so a release after that is no loss.
+    recovery_left_hold_start_frame: int | None = None
+    recovery_left_hold_end_frame: int | None = None
+    recovery_right_hold_start_frame: int | None = None
+    recovery_right_hold_end_frame: int | None = None
+    # Training: a Forced release (and a Failure-state initialization) always ends in a loss of its
+    # Hand when its override ends, and only a loss after one enters a Recovery; any other ends the
+    # episode (hand_lost). Evaluation: any loss does.
+    recovery_recover_any_loss: bool = False
+    # A loss counts as following a Forced release within the release (and its retreat) and this
+    # many steps after it; meanwhile the Object's track does not end the episode.
+    recovery_loss_window_steps: int = 50
+    # The Re-entry frame is searched in the lost Hand's approach, [0, its hold start); not None:
+    # only in its last this many frames (basin_3's approaches last 404 and 624 frames, longer
+    # than recovery_budget_steps, so an early Re-entry frame could not finish in time).
+    recovery_reentry_window_frames: int | None = 150
+    # The lost Hand's palm termination waits this many steps after the loss.
+    recovery_grace_steps: int = 60
+    # Both Phases resume when the lost Hand is back and the Object is within the usual thresholds
+    # of the frozen frame: object_position_threshold_m, and its tilt from the frozen frame's under this.
+    recovery_resume_tilt_rad: float = 0.5
+    # The episode ends this many steps after the loss if the Phases have not resumed.
+    recovery_budget_steps: int = 200
+    # Not None: the Table is forbidden during a Recovery (from the loss until the resume): the
+    # episode ends (table) when the basin's lowest point, its bottom rim (BASIN_BOTTOM_RADIUS about
+    # the basin frame's origin, in its z = 0 plane) under its current tilt, is less than this far
+    # above TABLE_TOP_Z, once the rim has been at least that high since the Forced release (or the
+    # loss) began (a release near lift-off starts lower: basin_3's rim is 0.6 cm up at lift-off and
+    # 3 cm from frame 710). None: the basin may be set down to regrasp (what the policies learned).
+    recovery_table_clearance_m: float | None = None
+    # Forced release: this fraction of the episodes starting before release_max_frame opens one
+    # random Hand at a uniform frame of [release_min_frame, release_max_frame] for release_steps
+    # steps (the Hand's open Home pose replaces its targets) and drives its Hand base away from
+    # the basin at release_retreat_speed_m_s (horizontally, along the basin's x axis: +x for the
+    # left Hand's bar, -x for the right's) and down at release_retreat_down_speed_m_s (the grasp
+    # is a fingertip hook under the bar); the policy's arm actions for that Limb are ignored:
+    # opening alone does not lose the bar, the two Hands squeeze the basin. None: from the
+    # Object's lift-off to 50 frames before the Hands open, from the Reference.
+    recovery_forced_release_probability: float = 0.2
+    recovery_release_min_frame: int | None = None
+    recovery_release_max_frame: int | None = None
+    recovery_release_steps: int = 20
+    recovery_release_retreat_speed_m_s: float = 0.25
+    recovery_release_retreat_down_speed_m_s: float = 0.15
+    # True: during the release the other Limb's arm action (its Hand-base twist) is zero too, so it
+    # holds its arm targets and cannot push the basin after the retreating Hand (the policy
+    # otherwise keeps the bar within reach of the open Hand); its finger actions stay the policy's.
+    recovery_release_hold_other_arm: bool = False
+    # Failure-state initialization: this fraction of the resets starts at a uniform lifted frame
+    # (lift-off + 20 to 50 frames before the Hands open) with a Forced release of one random Hand at once.
+    recovery_failure_start_probability: float = 0.15
+    # Evaluation (scripts/evaluate.py --forced-release): not None, every episode has a Forced
+    # release at this frame, of this Hand ("left" / "right"; None: a random one).
+    recovery_forced_release_frame: int | None = None
+    recovery_forced_release_hand: str | None = None
+
+    # --- Step rewind (docs/adr/0004-step-rewind-reward-set-down.md; basin_cube only) ----------
+    # Off, nothing below is used and the environment behaves as without it. On (CONTEXT.md: Step,
+    # Step rewind, Set-down), the cube taken out of the basin and at rest on the Table starts a
+    # Set-down, then the Phase returns to 0 with the Reference re-anchored (bimanual_training/rewind.py),
+    # and the observations grow by the Set-down bit (REWIND_OBSERVATIONS).
+    rewind_enabled: bool = False
+    # Cube out: its centre, in the basin's frame, below the basin's bottom or outside its inner radius
+    # at its height, for grace_steps steps, while the Reference has the cube in the basin: by default
+    # the run of frames with the Reference's cube in the basin (inside its inner radius, below the rim)
+    # that reaches the Reference's end; not None, from / to these frames instead.
+    rewind_detect_start_frame: int | None = None
+    rewind_detect_end_frame: int | None = None
+    # The cube's release into the basin (where step 2's re-anchoring begins); None: the first frame of
+    # the in-basin run after which the cube moves slower than rewind_rest_speed_m_s relative to the
+    # basin for rewind_rest_steps frames.
+    rewind_release_frame: int | None = None
+    # At rest on the Table: its centre within rest_height_tolerance of a cube lying on the Table, slower
+    # than rest_speed, for rest_steps consecutive steps.
+    rewind_rest_steps: int = 5
+    rewind_rest_height_tolerance_m: float = 0.01
+    rewind_rest_speed_m_s: float = 0.05
+    # The reachable box: +- this along x and y about the Reference's cube start. A cube at rest outside
+    # it, or under the basin's first-frame footprint (within its rim radius), ends the episode (cube_lost).
+    rewind_cube_box_m: float = 0.35
+    # GR1 guard: in training only an environment-made removal can start a Step rewind; any other cube
+    # out ends the episode (cube_lost). Evaluation: any cube out can.
+    rewind_any_removal: bool = False
+    # Failure-state initialization: this fraction of the training resets starts at a uniform lifted frame
+    # (the basin's lift-off + 20 to its highest frame) with the cube on the Table: the Reference's cube
+    # start plus a Gaussian offset (rewind_cube_offset_std_m per axis) inside the box and clear of the
+    # basin and the Hands, a uniform yaw, flat, at rest.
+    rewind_failure_start_probability: float = 0.15
+    rewind_cube_offset_std_m: float = 0.10
+    # Mid-episode removal: this fraction of the training episodes starting before the basin's lift-off
+    # has its cube teleported onto the Table (as above, the basin left as it is) at a uniform lifted frame.
+    rewind_removal_probability: float = 0.2
+    # Set-down: the episode ends (setdown_timeout) after this many steps (also the longest wait for the
+    # removed cube to come to rest, after which it is cube_lost).
+    rewind_setdown_steps: int = 200
+    # Exit: the basin within rewind_exit_object_m of its first-frame pose, its tilt from it under
+    # rewind_exit_tilt_rad, slower than rewind_rest_speed_m_s, and both Hands' palm keypoints (RMS) within
+    # rewind_exit_palm_m of their first-frame poses.
+    rewind_exit_tilt_rad: float = 0.5
+    rewind_exit_palm_m: float = 0.10
+    # The exit's basin tolerance [m]; None: object_position_threshold_m (0.12 by default).
+    rewind_exit_object_m: float | None = None
+    # Set-down rewards. The nominal Gaussians (palm keypoints, the basin's position and orientation) aim
+    # at the first frame, 20-40 cm away when the Set-down starts, where their nominal widths are ~0 and
+    # flat. Not None, these widths replace the nominal ones during a Set-down only (palm_keypoint_std_m,
+    # object_position_std_m, object_orientation_std_rad).
+    rewind_setdown_palm_std_m: float | None = None
+    rewind_setdown_object_std_m: float | None = None
+    rewind_setdown_object_orientation_std_rad: float | None = None
+    # > 0: a dense Set-down term, weight * (1 - clip(d / rewind_setdown_progress_scale_m, 0, 1)), d the
+    # mean of the basin's position error and both Hands' palm keypoint (RMS) errors to the first frame.
+    rewind_setdown_progress_weight: float = 0.0
+    rewind_setdown_progress_scale_m: float = 0.5
+    # After the exit the Hands' and the cube's tracks are re-anchored to the cube (from the grasp to the
+    # cube's lift-off in the Reference) and to the basin (from the cube's release). True: the cube's anchor
+    # ramps in from none at frame 0 (where the exit left the Hands) to the grasp, and the two anchors
+    # blend over the carry; False: the cube's anchor from frame 0 to the release, the basin's after it
+    # (the targets then jump at the exit and at the release).
+    rewind_blend_anchors: bool = True
+    # Evaluation (scripts/evaluate.py --cube-removal): not None, every episode's cube is teleported onto
+    # the Table at this frame (training perturbations off with a fixed start frame).
+    rewind_removal_frame: int | None = None
 
 
 @configclass

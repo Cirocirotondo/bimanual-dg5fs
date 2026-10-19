@@ -5,7 +5,12 @@ Training stage 2 (stage 1 has none). Right: the Reference with the Object as the
 it. An articulated Object (the book, the bag) is drawn with its joints (the cover's hinge, the bag's bends and twists)
 as simulated and as recorded, and the Scene's extra free bodies (the cube beside
 the basin) at their simulated and recorded poses too. Both use the README camera (scripts/render_setup.py). Errors are the worst
-Limb at each frame, as scripts/evaluate.py scores them.
+Limb at each frame, as scripts/evaluate.py scores them. With grasp recovery the left panel also
+shows each Hand's Phase, which Hand is lost and the Recovery, and draws the two Grip points
+(green held, red lost). The episode's step and time stand next to the frame (in a Recovery the
+frame stands still). With the Step rewind the left panel shows "SET-DOWN (t s)" during a Set-down
+and "REWOUND" after it, draws the Set-down's targets (the first frame's Hand bases and basin centre,
+yellow) and where the removed cube came to rest (blue); the right panel then shows the first frame.
 """
 import os
 
@@ -23,6 +28,11 @@ FPS = 50
 HOLD_S = 1.5                    # the last frame is held this long
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+GRIP_MARKER_RADIUS_M = 0.015
+HELD_RGBA = (0.2, 0.9, 0.3, 1.0)
+LOST_RGBA = (1.0, 0.2, 0.2, 1.0)
+TARGET_RGBA = (1.0, 0.85, 0.1, 1.0)
+REST_RGBA = (0.2, 0.5, 1.0, 1.0)
 
 
 def drawn_object(cfg):
@@ -110,10 +120,10 @@ class SceneRenderer:
         self.camera.azimuth = 125.0
         self.camera.elevation = -30.0
 
-    def render(self, q, object_pose=None, object_joint_q=None, extra_poses=None):
+    def render(self, q, object_pose=None, object_joint_q=None, extra_poses=None, markers=()):
         """``object_joint_q``: an articulated Object's joints (scene.OBJECT_JOINTS order); None draws them at 0.
         ``extra_poses``: {name: xyz + xyzw} of the extra free bodies; a missing one is hidden, as the
-        Object is when ``object_pose`` is None."""
+        Object is when ``object_pose`` is None. ``markers``: (position, rgba) spheres drawn on top."""
         for limb, addresses in enumerate(self.joints):
             self.data.qpos[addresses] = q[limb]
         self.data.qpos[self.object_joints] = 0.0 if object_joint_q is None else object_joint_q
@@ -126,6 +136,14 @@ class SceneRenderer:
                 self.data.qpos[address:address + 7] = [x, y, z, qw, qx, qy, qz]
         mujoco.mj_forward(self.model, self.data)
         self.renderer.update_scene(self.data, self.camera)
+        scene_ = self.renderer.scene
+        for position, rgba in markers:
+            if scene_.ngeom >= scene_.maxgeom:
+                break
+            mujoco.mjv_initGeom(scene_.geoms[scene_.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+                                np.array([GRIP_MARKER_RADIUS_M, 0.0, 0.0]), np.asarray(position, dtype=np.float64),
+                                np.eye(3).flatten(), np.asarray(rgba, dtype=np.float32))
+            scene_.ngeom += 1
         return self.renderer.render()
 
     def close(self):
@@ -175,6 +193,14 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
     if "object_joint_error_mean_rad" in result:
         summary += (f", {'joints' if reference.object_joints > 1 else 'hinge'} "
                     f"{np.degrees(result['object_joint_error_mean_rad']):.0f} deg")
+    if result.get("rewind", {}).get("setdown_entered"):
+        rewind = result["rewind"]
+        summary += (f", Set-down {rewind['setdown_time_s']:.1f} s, "
+                    + ("rewound" if rewind["exit_reached"] else "exit not reached"))
+    if result.get("recovery", {}).get("lost_hand"):
+        recovery = result["recovery"]
+        summary += (f", {recovery['lost_hand']} lost, " + (f"resumed at {recovery['resumed_at_frame']}"
+                                                         if recovery["resumed_at_frame"] is not None else "not resumed"))
     reference_joints = reference.object_joint_q.cpu().numpy()
     joints = trace.get("object_joint_q")
     # The extra free bodies: simulated (left; none in stage 1) and as recorded (right).
@@ -189,12 +215,46 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
     with imageio.get_writer(path, fps=FPS, codec="libx264", quality=7, macro_block_size=4) as writer:
         frame = None
         objects = trace.get("object_pose")
+        steps = trace.get("step")
+        step_dt = trace.get("step_dt", 1.0 / FPS)
         for k, (q, index, palm, hand) in enumerate(zip(trace["q"], trace["reference_index"], trace["palm_m"],
                                                        trace["hand_rad"])):
             joint_q = None if joints is None else joints[k]
             right_joint_q = recorded_joints[k] if recorded_joints is not None else reference_joints[index]
-            left_lines = [f"policy: {label}", f"frame {index}/{last}   palm {100 * palm:.1f} cm   hand {hand:.3f} rad"]
+            # The episode's step and time next to the frame: in a Recovery the frame stands still.
+            step = int(steps[k]) if steps is not None and k < len(steps) else k + 1
+            left_lines = [f"policy: {label}",
+                          f"frame {index}/{last}  step {step} ({step * step_dt:.2f} s)   palm {100 * palm:.1f} cm   "
+                          f"hand {hand:.3f} rad"]
+            markers = ()
+            if trace.get("limb_index") is not None and len(trace["limb_index"]):
+                # Grasp recovery: each Hand's Phase, the lost one and the Grip points.
+                lost, frames = trace["lost"][k], trace["limb_index"][k]
+                status = ", ".join(f"{side} {'LOST' if lost[l] else 'holds'} @ {int(frames[l])}"
+                                   for l, side in enumerate(limbs.SIDES))
+                if trace["in_recovery"][k]:
+                    status = "RECOVERY: " + status
+                if trace["releasing"][k]:
+                    status += "   (Forced release)"
+                left_lines.append(status)
+                markers = [(point, LOST_RGBA if lost[l] else HELD_RGBA) for l, point in enumerate(trace["grip_points"][k])]
             right_lines = ["Reference", f"start frame {result['start']}"]
+            if trace.get("setdown") is not None and len(trace["setdown"]):
+                # Step rewind: the Set-down (its targets are the Reference's first frame) and the rewind.
+                markers = list(markers)
+                if trace["setdown"][k]:
+                    left_lines.append(f"SET-DOWN ({trace['setdown_steps'][k] * step_dt:.2f} s)")
+                    right_lines.append("Set-down targets: first frame")
+                    markers += [(point, TARGET_RGBA) for point in trace["setdown_palm_targets"]]
+                    # The basin's first-frame centre, drawn at its rim's height (its origin is its bottom).
+                    markers.append((np.asarray(trace["setdown_reference_object"][:3]) + [0.0, 0.0, scene.BASIN_HEIGHT],
+                                    TARGET_RGBA))
+                elif trace["rewound"][k]:
+                    left_lines.append("REWOUND")
+                if trace["cube_rest"][k] is not None:
+                    # On top of the cube where it came to rest.
+                    markers.append((np.asarray(trace["cube_rest"][k]) + [0.0, 0.0, scene.OBJECT_SIZE / 2.0 + 0.02],
+                                    REST_RGBA))
             if joint_q is not None and len(joint_q):
                 left_lines.append(joint_caption(object_name, joint_q))
             if len(right_joint_q):
@@ -202,7 +262,7 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
             left_extras = {name: track[k] for name, track in simulated_extras.items() if track is not None}
             right_extras = {name: track[k] if trace.get(f"reference_{name}") is not None else track[index]
                             for name, track in recorded_extras.items() if track is not None}
-            left = _caption(renderer.render(q, None if objects is None else objects[k], joint_q, left_extras),
+            left = _caption(renderer.render(q, None if objects is None else objects[k], joint_q, left_extras, markers),
                             left_lines)
             right_q = trace["reference_q"][k] if trace.get("reference_q") is not None else reference_q[index]
             right_object = (trace["reference_object"][k] if trace.get("reference_object") is not None

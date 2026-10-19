@@ -27,6 +27,14 @@ from bimanual_dg5fs import scene
 BASIN_COLOR = (0.35, 0.60, 0.85)    # the Scene's basin rgba
 
 
+def grip_points_in_body():
+    """``[(x, y, z)] * 2``: the basin's Grip points in its body frame, the middle of its two grip bars
+    (scene.py builds them along y at the rim's height), the left Hand's (+x) first: in the basin
+    Demonstrations the left Hand holds the +x bar."""
+    bar_x = scene.BASIN_TOP_RADIUS + scene.BASIN_LIP_RADIUS + scene.BASIN_HANDLE_GAP + scene.BASIN_HANDLE_RADIUS
+    return [(bar_x, 0.0, scene.BASIN_HEIGHT), (-bar_x, 0.0, scene.BASIN_HEIGHT)]
+
+
 def _xyzw(wxyz):
     return (float(wxyz[1]), float(wxyz[2]), float(wxyz[3]), float(wxyz[0]))
 

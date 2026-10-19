@@ -35,6 +35,12 @@ def reference_object(name):
     return "cube"
 
 
+def reference_info(name):
+    """The sidecar (training/references/<name>.json) of the Reference ``name``, {} without one."""
+    sidecar = REFERENCES_DIR / f"{name}.json"
+    return json.loads(sidecar.read_text()) if sidecar.is_file() else {}
+
+
 def palm_keypoints(position, quat, lever_arm_m=PALM_LEVER_ARM_M):
     """``(..., 4, 3)``: the Hand-base origin and three points at ``lever_arm_m`` along its axes."""
     axes = torch.eye(3, dtype=position.dtype, device=position.device) * lever_arm_m

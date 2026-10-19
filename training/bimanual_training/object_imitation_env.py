@@ -37,6 +37,22 @@ termination on its position error, and per Limb its centre and 6D orientation in
 the Hand-base frame. The cube may land in the basin turned by 90 degrees, so its
 orientation is the one of its 24 symmetries closest to the Reference's current
 orientation (Object symmetry, as in Training stage 3), in rewards and observations.
+
+Grasp recovery (cfg recovery_enabled, the basin only; recovery.py and
+docs/adr/0003-recovery-per-hand-phase.md): each Hand gets its own Phase, Hand losses are
+detected from the basin's Grip points (the middles of its grip bars), Forced releases and
+Failure-state initializations perturb training, and a Recovery replaces the Object target
+of the holding Hand and replays the lost Hand's approach. The observations append, last of
+all, per Limb its Grip point in its Hand-base frame, its lost bit and its own Phase. Off,
+none of it runs.
+
+Step rewind (cfg rewind_enabled, basin_cube only; rewind.py and
+docs/adr/0004-step-rewind-reward-set-down.md): the cube taken out of the basin by the
+environment (a Failure-state initialization or a mid-episode removal) and at rest on the Table
+starts a Set-down (the Reference suspended at its first frame, the cube untracked), then the
+Phase returns to 0 with the Reference re-anchored to the cube and the basin (every Reference
+read goes through ``ref``); a cube out the policy caused ends the episode. The observations
+append, last of all, the Set-down bit. Off, none of it runs.
 """
 from __future__ import annotations
 
@@ -48,11 +64,13 @@ from isaaclab.assets import Articulation, ArticulationCfg, RigidObject, RigidObj
 from isaaclab.sim.spawners.materials import RigidBodyMaterialBaseCfg
 
 from bimanual_dg5fs import scene
-from bimanual_training.basin import BasinCfg
+from bimanual_training.basin import BasinCfg, grip_points_in_body
 from bimanual_training.cuboid_symmetry import cuboid_rotation_symmetries
 from bimanual_training.motion_imitation_cfg import PROTO_ENV, BimanualObjectImitationEnvCfg, object_observation_space
 from bimanual_training.motion_imitation_env import BimanualMotionImitationEnv, gaussian
+from bimanual_training.recovery import GraspRecovery
 from bimanual_training.reference import reference_object
+from bimanual_training.rewind import StepRewind
 from bimanual_training.rotations import (
     normalize_canonical_quaternion,
     quat_conjugate,
@@ -114,8 +132,14 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         if set(self.extra_object_names) - {"cube"}:
             raise ValueError(f"extra free bodies {self.extra_object_names}: only the cube is supported")
         self.extra_objects = {}
-        if self.articulated or self.extra_object_names:
-            cfg.observation_space = object_observation_space(cfg.object)
+        if cfg.recovery_enabled and cfg.object != "basin":
+            raise ValueError(f"grasp recovery is implemented for the basin only, not the {cfg.object}")
+        if cfg.rewind_enabled and cfg.object != "basin_cube":
+            raise ValueError(f"the Step rewind is implemented for basin_cube only, not the {cfg.object}")
+        if self.articulated or self.extra_object_names or cfg.recovery_enabled:
+            cfg.observation_space = object_observation_space(cfg.object, cfg.recovery_enabled, cfg.rewind_enabled)
+        self.recovery = None
+        self.rewind = None
         # Before the simulation (and its MuJoCo-Warp solver) is created from cfg.sim.
         if self.extra_object_names:
             cfg.sim.physics.solver_cfg.nconmax = cfg.basin_cube_nconmax
@@ -126,6 +150,14 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         super().__init__(cfg, render_mode, **kwargs)
         if self.articulated:
             self._resolve_object_joints()
+        if cfg.object == "basin":
+            # The rigid basin's Grip points are fixed in its root body (grip_points()).
+            self.grip_bodies = None
+            self.grip_in_body = torch.tensor(grip_points_in_body(), device=self.device)           # (2, 3)
+        if cfg.recovery_enabled:
+            self.recovery = GraspRecovery(self)
+        if cfg.rewind_enabled:
+            self.rewind = StepRewind(self)
 
     # ------------------------------------------------------------------ scene
 
@@ -283,8 +315,18 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             body.write_root_pose_to_sim_index(root_pose=pose.contiguous(), env_ids=ids)
             body.write_root_velocity_to_sim_index(
                 root_velocity=self.ref(f"{name}_velocity", start, env_ids).contiguous(), env_ids=ids)
+        if self.recovery is not None:
+            self.recovery.reset(env_ids, start)
+        if self.rewind is not None:
+            self.rewind.reset(env_ids, start)
 
     # ------------------------------------------------------------------ state
+
+    def ref(self, key, index, env_ids=None):
+        if self.rewind is None:
+            return super().ref(key, index, env_ids)
+        # The Step rewind: the first frame in a Set-down, the re-anchored Reference after it.
+        return self.rewind.ref(key, index, env_ids)
 
     def object_pose(self):
         """Object position ``(N, 3)`` in the env frame and orientation ``(N, 4)`` xyzw."""
@@ -304,14 +346,42 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         chosen = candidates[torch.arange(len(quat), device=self.device), best]
         return pose[:, 0:3] - self.scene.env_origins, normalize_canonical_quaternion(chosen)
 
+    def cube_state(self):
+        """The cube beside the basin as simulated: position ``(N, 3)`` in the env frame, xyzw orientation
+        ``(N, 4)`` (not symmetry-chosen) and linear velocity ``(N, 3)``."""
+        body = self.extra_objects["cube"]
+        pose = body.data.root_link_pose_w.torch
+        return (pose[:, 0:3] - self.scene.env_origins, normalize_canonical_quaternion(pose[:, 3:7]),
+                body.data.root_com_lin_vel_w.torch)
+
+    def object_linear_velocity(self):
+        """``(N, 3)`` the Object's linear velocity [m/s]."""
+        return self.object.data.root_com_lin_vel_w.torch
+
+    def write_cube_pose(self, env_ids, pose):
+        """Put the cube of ``env_ids`` at ``pose`` ``(M, 7)`` (env frame, xyzw) at rest (the Step rewind's removal)."""
+        world = pose.clone()
+        world[:, :3] += self.scene.env_origins[env_ids]
+        ids = env_ids.to(torch.int32)
+        body = self.extra_objects["cube"]
+        body.write_root_pose_to_sim_index(root_pose=world.contiguous(), env_ids=ids)
+        body.write_root_velocity_to_sim_index(root_velocity=torch.zeros((len(env_ids), 6), device=self.device),
+                                              env_ids=ids)
+
     def object_joint_q(self):
         """``(N, J)`` an articulated Object's joint positions [rad]."""
         return self.object.data.joint_pos.torch
 
     def grip_points(self):
-        """``(N, K, 3)`` the points the fingers lift an articulated Object by, in the env frame: the book
-        cover's fore-edge midpoint (K = 1); the bag's +x and -x short ends (K = 2)."""
-        bodies = self.object.data.body_link_pose_w.torch[:, self.grip_bodies]                        # (N, K, 7)
+        """``(N, K, 3)`` the Object's Grip points in the env frame: the book cover's fore-edge midpoint
+        (K = 1); the bag's +x and -x short ends (K = 2); the basin's two grip bars, the left Hand's
+        first (K = 2)."""
+        if self.grip_bodies is None:
+            # A rigid Object (the basin): its Grip points are fixed in its root body.
+            root = self.object.data.root_link_pose_w.torch.unsqueeze(1)
+            bodies = root.expand(-1, len(self.grip_in_body), -1)                                     # (N, K, 7)
+        else:
+            bodies = self.object.data.body_link_pose_w.torch[:, self.grip_bodies]                    # (N, K, 7)
         quat = normalize_canonical_quaternion(bodies[..., 3:7])
         return (bodies[..., 0:3] - self.scene.env_origins.unsqueeze(1)
                 + quat_rotate(quat, self.grip_in_body.expand_as(bodies[..., 0:3])))
@@ -325,6 +395,16 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         return per_limb.flatten(1)
 
     def _extra_observations(self):
+        observation = self._object_observations()
+        if self.recovery is not None:
+            # Last of all, so a checkpoint trained without grasp recovery expands with zeros.
+            observation = torch.cat((observation, self.recovery.observations()), dim=1)
+        if self.rewind is not None:
+            # Last of all too: the Set-down bit.
+            observation = torch.cat((observation, self.rewind.observations()), dim=1)
+        return observation
+
+    def _object_observations(self):
         object_position, object_quat = self.object_pose()
         palm_position, palm_quat = self.palm_pose()
         observation = self._in_hand_frames(object_position, object_quat, palm_position, palm_quat)
@@ -365,9 +445,28 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         reward, metrics, palm_error, hand_error = super()._compute_metrics()
         cfg = self.cfg
         position_error, orientation_error = self._object_errors()
-        position_reward = gaussian(position_error.square(), cfg.object_position_std_m)
-        orientation_reward = gaussian(orientation_error.square(), cfg.object_orientation_std_rad)
-        reward = reward + cfg.object_position_weight * position_reward + cfg.object_orientation_weight * orientation_reward
+        tracked_error, orientation_weight = position_error, cfg.object_orientation_weight
+        if self.recovery is not None:
+            # In a Recovery the Object target is the holding Hand's Grip point kept where it was at
+            # the loss (same weight and width), and the Object's orientation is not scored.
+            recovering = self.recovery.in_recovery
+            tracked_error = torch.where(recovering, self.recovery.held_grip_error(), position_error)
+            orientation_weight = orientation_weight * (~recovering).float()
+            metrics.update(self.recovery.metrics())
+        position_std, orientation_std = cfg.object_position_std_m, cfg.object_orientation_std_rad
+        if self.rewind is not None:
+            # A Set-down may score the basin with wider Gaussians (None: the nominal ones, as is).
+            position_std = self.rewind.setdown_std(position_std, cfg.rewind_setdown_object_std_m)
+            orientation_std = self.rewind.setdown_std(orientation_std, cfg.rewind_setdown_object_orientation_std_rad)
+        position_reward = gaussian(tracked_error.square(), position_std)
+        orientation_reward = gaussian(orientation_error.square(), orientation_std)
+        reward = reward + cfg.object_position_weight * position_reward + orientation_weight * orientation_reward
+        if self.rewind is not None:
+            # The dense Set-down term (None when its weight is 0).
+            progress = self.rewind.setdown_progress(position_error, palm_error)
+            if progress is not None:
+                reward = reward + cfg.rewind_setdown_progress_weight * progress
+                metrics["reward_rewind_setdown_progress"] = progress
         object_height = self.object_pose()[0][:, 2]
         metrics.update({
             "reward_object_position": position_reward,
@@ -376,7 +475,8 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             "object_orientation_error_rad": orientation_error,
             "object_height_m": object_height,
         })
-        self._object_position_error = position_error
+        # The Object termination tests the tracked error (in a Recovery, the held Grip point's).
+        self._object_position_error = tracked_error
         if self.articulated:
             joint_error = self.object_joint_q() - self.ref("object_joint_q", self.reference_index)       # (N, J)
             joint_reward = gaussian(joint_error.square().mean(-1), cfg.object_joint_std_rad)
@@ -391,6 +491,12 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             cube_error, cube_angle, cube_position = self._cube_errors()
             cube_position_reward = gaussian(cube_error.square(), cfg.cube_position_std_m)
             cube_orientation_reward = gaussian(cube_angle.square(), cfg.cube_orientation_std_rad)
+            if self.rewind is not None:
+                # The cube is not tracked while it is awaited at rest or in a Set-down.
+                untracked = self.rewind.cube_untracked()
+                cube_position_reward = torch.where(untracked, 0.0, cube_position_reward)
+                cube_orientation_reward = torch.where(untracked, 0.0, cube_orientation_reward)
+                metrics.update(self.rewind.metrics())
             reward = (reward + cfg.cube_position_weight * cube_position_reward
                       + cfg.cube_orientation_weight * cube_orientation_reward)
             basin_position = self.object_pose()[0]
@@ -408,8 +514,76 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             self._cube_position_error = cube_error
         return reward, metrics, palm_error, hand_error
 
+    # ---------------------------------------------- grasp recovery: per-Hand Phase hooks
+
+    def _choose_start(self, env_ids, start):
+        if self.rewind is not None:
+            return self.rewind.choose_start(env_ids, start)
+        if self.recovery is None:
+            return start
+        return self.recovery.choose_start(env_ids, start)
+
+    def _advance_phase(self):
+        if self.rewind is not None:
+            self.rewind.advance()
+            return
+        if self.recovery is None:
+            super()._advance_phase()
+            return
+        self.recovery.advance()
+
+    def _limb_ref(self, key):
+        if self.recovery is None:
+            return super()._limb_ref(key)
+        return self.recovery.limb_ref(key)
+
+    def _palm_keypoint_std(self):
+        nominal = super()._palm_keypoint_std()
+        if self.rewind is None or self.cfg.rewind_setdown_palm_std_m is None:
+            return nominal
+        return self.rewind.setdown_std(nominal, self.cfg.rewind_setdown_palm_std_m).unsqueeze(1)
+
+    def _limb_violations(self, palm_error, hand_error):
+        if self.rewind is not None:
+            return self.rewind.limb_violations(*super()._limb_violations(palm_error, hand_error))
+        if self.recovery is None:
+            return super()._limb_violations(palm_error, hand_error)
+        palm, hand = self.recovery.limb_violations(palm_error > self.cfg.palm_keypoint_threshold_m,
+                                                   hand_error > self.cfg.hand_position_threshold_rad)
+        return palm.any(dim=1), hand.any(dim=1)
+
+    def _extra_termination(self):
+        if self.rewind is not None:
+            return self.rewind.termination()
+        return None if self.recovery is None else self.recovery.termination()
+
+    def _override_twist(self, twist):
+        if self.recovery is None:
+            return twist
+        return self.recovery.override_twist(twist)
+
+    def _override_targets(self):
+        if self.recovery is not None:
+            self.recovery.override_targets()
+
+    def _add_extras(self, extras):
+        if self.recovery is not None:
+            extras["recovery"] = self.recovery.extras()
+        if self.rewind is not None:
+            extras["rewind"] = self.rewind.extras()
+
+    def _log_episodes(self, done, log):
+        if self.recovery is not None:
+            self.recovery.log_episodes(done, self._early, log)
+        if self.rewind is not None:
+            self.rewind.log_episodes(done, self._early, log)
+
     def _extra_violation(self):
         violation = self._object_position_error > self.cfg.object_position_threshold_m
+        if self.recovery is not None:
+            # A Forced release drops the basin on purpose: until its Hand loss starts a Recovery (or
+            # its loss window closes) the Object's own track does not end the episode.
+            violation = violation & ~(self.recovery.loss_allowed() & ~self.recovery.in_recovery)
         if self.articulated and self.cfg.object_joint_threshold_rad is not None:
             violation = violation | (self._object_joint_error > self.cfg.object_joint_threshold_rad)
         # A blown-up Object ends its episode like a blown-up Limb does.
@@ -419,6 +593,12 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             finite = finite & torch.isfinite(self.object_joint_q()).all(dim=1)
         if self.extra_objects:
             violation = violation | (self._cube_position_error > self.cfg.cube_position_threshold_m)
+            if self.rewind is not None:
+                # In a Set-down the Object and the cube terminations are replaced by its own (rewind.py);
+                # while the removed cube is awaited at rest the cube's is off.
+                untracked = self.rewind.cube_untracked()
+                basin = self._object_position_error > self.cfg.object_position_threshold_m
+                violation = torch.where(untracked, basin & ~self.rewind.suspended(), violation)
             for body in self.extra_objects.values():
                 finite = finite & torch.isfinite(body.data.root_link_pose_w.torch).all(dim=1)
         return violation | ~finite

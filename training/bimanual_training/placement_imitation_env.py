@@ -43,6 +43,8 @@ class BimanualPlacementImitationEnv(BimanualObjectImitationEnv):
         self.bank_translation = bank["translation"].to(device)                   # (T, 3)
         self.bank_yaw = bank["yaw"].to(device)                                   # (T,)
         self.bank_arm_q = bank["arm_q"].to(device)                               # (T, F, 2, 6)
+        if cfg.recovery_enabled:
+            raise ValueError("grasp recovery is implemented for the basin in Training stage 2 only")
         if cfg.observe_placement:
             cfg.observation_space = 2 * OBSERVATIONS_PER_LIMB + 1 + 2 * 9 + 3
         super().__init__(cfg, render_mode, **kwargs)

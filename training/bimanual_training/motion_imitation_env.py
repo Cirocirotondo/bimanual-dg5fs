@@ -30,7 +30,7 @@ from bimanual_training import limbs
 from bimanual_training.kinematics import LimbKinematics
 from bimanual_training.motion_imitation_cfg import ACTIONS_PER_LIMB, BimanualMotionImitationEnvCfg, make_limb_cfg
 from bimanual_training.operational_space import damped_least_squares_step, saturate_direction_preserving
-from bimanual_training.reference import PALM_LEVER_ARM_M, Reference, palm_keypoints
+from bimanual_training.reference import PALM_LEVER_ARM_M, Reference, palm_keypoints, reference_info
 from bimanual_training.rotations import (
     matrix_to_quat,
     normalize_canonical_quaternion,
@@ -45,6 +45,9 @@ NA = limbs.NUM_ARM
 
 
 def gaussian(mean_squared_error, std):
+    """``exp(-mse / (2 std^2))``; ``std`` a number, or a tensor broadcasting against the error (per env)."""
+    if torch.is_tensor(std):
+        return torch.exp(-mean_squared_error / (2.0 * std.square()))
     return torch.exp(-mean_squared_error / (2.0 * float(std) ** 2))
 
 
@@ -61,6 +64,16 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         if abs(self.reference.dt - cfg.sim.dt * cfg.decimation) > 1e-6:
             raise ValueError(f"Reference at {self.reference.dt} s per frame, control step {cfg.sim.dt * cfg.decimation}")
         cfg.episode_length_s = self.reference.frames * self.reference.dt
+        if cfg.phase_last_index is None:
+            # A truncated Reference keeps its source's Phase mapping (scripts/truncate_reference.py).
+            source = reference_info(cfg.reference).get("phase_last_index_of_source")
+            if source is not None:
+                cfg.phase_last_index = int(source)
+                print(f"[phase] {cfg.reference}: Phase = frame / {cfg.phase_last_index} (its source's mapping)",
+                      flush=True)
+        # The observed Phase's denominator (an int, as the Reference's last index).
+        self.phase_last_index = (self.reference.last_index if cfg.phase_last_index is None
+                                 else int(cfg.phase_last_index))
         self.kinematics = [LimbKinematics(limbs.urdf_path(side), limbs.ARM_JOINTS, limbs.HAND_JOINTS, device=device)
                            for side in limbs.SIDES]
         super().__init__(cfg, render_mode, **kwargs)
@@ -127,6 +140,47 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         """``(N,)`` bool: a stage-specific termination condition this step, or None."""
         return None
 
+    # Hooks for a per-Hand Phase (grasp recovery, object_imitation_env.py). By default both
+    # Limbs follow the single Phase ``reference_index``.
+    def _choose_start(self, env_ids, start):
+        """The Reference frames ``(count,)`` the episodes of ``env_ids`` start at, given RSI's ``start``."""
+        return start
+
+    def _advance_phase(self):
+        """Advance the Phase one frame (at the top of each step's dones)."""
+        self.reference_index.add_(1).clamp_(max=self.reference.last_index)
+
+    def _limb_ref(self, key):
+        """The Reference's per-Limb ``key`` (q, dq, palm_position, palm_keypoints, fingertips) that each
+        Limb is scored against this step, ``(N, 2, ...)``."""
+        return self.ref(key, self.reference_index)
+
+    def _palm_keypoint_std(self):
+        """The palm keypoint Gaussian's width: a number, or ``(N, 1)`` per env (the Step rewind's Set-down)."""
+        return self.cfg.palm_keypoint_std_m
+
+    def _limb_violations(self, palm_error, hand_error):
+        """``(N,)`` bool each: a Limb past the palm keypoint or the hand joint threshold this step."""
+        return ((palm_error > self.cfg.palm_keypoint_threshold_m).any(dim=1),
+                (hand_error > self.cfg.hand_position_threshold_rad).any(dim=1))
+
+    def _extra_termination(self):
+        """``(N,)`` bool: a stage-specific condition that ends the episode at once, or None."""
+        return None
+
+    def _override_twist(self, twist):
+        """The world twist actions ``(N, 2, 6)`` the IK executes (e.g. a Forced release's retreat)."""
+        return twist
+
+    def _override_targets(self):
+        """Overwrite ``position_targets`` after the policy's actions set them (e.g. a Forced release)."""
+
+    def _add_extras(self, extras):
+        """Add per-step entries to the step's ``extras``."""
+
+    def _log_episodes(self, done, log):
+        """Add ``Episode/...`` entries over the episodes ``done`` (bool ``(N,)``) ending this step."""
+
     def _resolve_layout(self):
         device = self.device
         self.wrist_body = []
@@ -168,6 +222,11 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         # world <- base_link, per Limb
         self.base_rotation = torch.stack([limbs.base_rotation(side, device=device) for side in limbs.SIDES])
         self.default_hand = self.reference.q[:, :, NA:].mean(dim=0)          # (2, 20)
+        # A truncated Reference keeps its source's default hand pose (scripts/truncate_reference.py): the
+        # hand actions are residuals on it, so a policy trained on the source commands the same targets.
+        source = reference_info(self.cfg.reference).get("default_hand_of_source")
+        if source is not None:
+            self.default_hand = torch.tensor(source, dtype=self.default_hand.dtype, device=device)
 
     def _allocate_buffers(self):
         n, device = self.num_envs, self.device
@@ -284,7 +343,8 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         # action_filter_alpha; 1 = raw). Rewards keep scoring the raw actions.
         self.filtered_actions.lerp_(self.actions, self.cfg.action_filter_alpha)
         per_limb = self.filtered_actions.view(self.num_envs, NUM_LIMBS, ACTIONS_PER_LIMB)
-        arm = self._arm_targets(self._world_twist(per_limb[..., :6]), self.q[..., :NA], self.position_targets[..., :NA])
+        arm = self._arm_targets(self._override_twist(self._world_twist(per_limb[..., :6])), self.q[..., :NA],
+                                self.position_targets[..., :NA])
         residual = (per_limb[..., 6:] * self.cfg.hand_action_scale).clamp(
             -self.cfg.hand_action_clip_rad, self.cfg.hand_action_clip_rad)
         hand = torch.maximum(torch.minimum(self.default_hand + residual, self.joint_upper[:, NA:]),
@@ -292,6 +352,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         self.previous_targets_2.copy_(self.previous_targets)
         self.previous_targets.copy_(self.position_targets)
         self.position_targets.copy_(torch.cat((arm, hand), dim=-1))
+        self._override_targets()
 
     def _apply_action(self):
         delta = (self.position_targets - self.applied_targets).clamp(-self.target_slew_per_step,
@@ -318,6 +379,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             start = torch.where(at_beginning, torch.zeros_like(start), start)
         else:
             start = torch.full((count,), int(self.cfg.rsi_start_index), dtype=torch.long, device=self.device)
+        start = self._choose_start(env_ids, start)
         self._before_reset(env_ids)
         q, dq = self.ref("q", start, env_ids), self.ref("dq", start, env_ids)       # (count, 2, 26)
         self.reference_index[env_ids] = start
@@ -364,7 +426,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             quat_to_rotation_6d(palm_quat),
             tips_palm.flatten(2),
         ), dim=-1)
-        phase = (self.reference_index.float() / self.reference.last_index).unsqueeze(1)
+        phase = (self.reference_index.float() / self.phase_last_index).unsqueeze(1)
         observation = torch.cat((per_limb.flatten(1), phase), dim=1)
         extra = self._extra_observations()
         if extra is not None:
@@ -373,13 +435,12 @@ class BimanualMotionImitationEnv(DirectRLEnv):
 
     def _compute_metrics(self):
         cfg = self.cfg
-        index = self.reference_index
         q, dq = self.q, self.dq
-        reference_q, reference_dq = self.ref("q", index), self.ref("dq", index)
+        reference_q, reference_dq = self._limb_ref("q"), self._limb_ref("dq")
         palm_position, palm_quat = self.palm_pose()
         palm_mse = (palm_keypoints(palm_position, palm_quat, PALM_LEVER_ARM_M)
-                    - self.ref("palm_keypoints", index)).square().sum(-1).mean(-1)          # (N, 2)
-        tip_error = (self.fingertips() - self.ref("fingertips", index)).norm(dim=-1).mean(-1)
+                    - self._limb_ref("palm_keypoints")).square().sum(-1).mean(-1)          # (N, 2)
+        tip_error = (self.fingertips() - self._limb_ref("fingertips")).norm(dim=-1).mean(-1)
         hand_q_error = q[..., NA:] - reference_q[..., NA:]
         hand_dq_error = dq[..., NA:] - reference_dq[..., NA:]
         action_delta = (self.actions - self.previous_actions).view(self.num_envs, NUM_LIMBS, ACTIONS_PER_LIMB)
@@ -387,7 +448,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         arm_action_rate = torch.where(self.suppress_arm_action_rate[:, None, None],
                                       torch.zeros_like(action_delta[..., :6]), action_delta[..., :6])
         terms = {
-            "palm_keypoint": (cfg.palm_keypoint_weight, gaussian(palm_mse, cfg.palm_keypoint_std_m)),
+            "palm_keypoint": (cfg.palm_keypoint_weight, gaussian(palm_mse, self._palm_keypoint_std())),
             "hand_position": (cfg.hand_position_weight,
                               gaussian(hand_q_error.square().mean(-1), cfg.hand_position_std_rad)),
             "hand_velocity": (cfg.hand_velocity_weight,
@@ -417,7 +478,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         hand_error = hand_q_error.abs().amax(dim=-1)
         metrics.update({
             "palm_keypoint_error_m": palm_error.amax(dim=1),
-            "palm_position_error_m": (palm_position - self.ref("palm_position", index)).norm(dim=-1).amax(dim=1),
+            "palm_position_error_m": (palm_position - self._limb_ref("palm_position")).norm(dim=-1).amax(dim=1),
             "fingertip_error_m": tip_error.amax(dim=1),
             "hand_max_error_rad": hand_error.amax(dim=1),
             "hand_rms_error_rad": hand_q_error.square().mean(-1).sqrt().amax(dim=1),
@@ -428,21 +489,29 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         return reward, metrics, palm_error, hand_error
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        self.reference_index.add_(1).clamp_(max=self.reference.last_index)
+        self._advance_phase()
         reward, metrics, palm_error, hand_error = self._compute_metrics()
         self.suppress_arm_action_rate.fill_(False)
-        palm_violation = (palm_error > self.cfg.palm_keypoint_threshold_m).any(dim=1)
-        hand_violation = (hand_error > self.cfg.hand_position_threshold_rad).any(dim=1)
+        palm_violation, hand_violation = self._limb_violations(palm_error, hand_error)
         self.palm_violation_steps = torch.where(palm_violation, self.palm_violation_steps + 1, 0)
         self.hand_violation_steps = torch.where(hand_violation, self.hand_violation_steps + 1, 0)
-        early = (self.palm_violation_steps >= self.cfg.grace_steps) | (self.hand_violation_steps >= self.cfg.grace_steps)
+        palm_ended = self.palm_violation_steps >= self.cfg.grace_steps
+        hand_ended = self.hand_violation_steps >= self.cfg.grace_steps
+        early = palm_ended | hand_ended
         # A blown-up world ends its episode; nothing non-finite reaches the learner.
         finite = torch.isfinite(self.q).flatten(1).all(dim=1) & torch.isfinite(self.dq).flatten(1).all(dim=1)
         early = early | ~finite
+        # Why each episode ended early this step (scripts/evaluate.py reports it).
+        self._terminations = {"palm": palm_ended, "hand_joint": hand_ended, "non_finite": ~finite}
         extra = self._extra_violation()
         if extra is not None:
             self.extra_violation_steps = torch.where(extra, self.extra_violation_steps + 1, 0)
-            early = early | (self.extra_violation_steps >= self.cfg.grace_steps)
+            self._terminations["object"] = self.extra_violation_steps >= self.cfg.grace_steps
+            early = early | self._terminations["object"]
+        immediate = self._extra_termination()
+        if immediate is not None:
+            self._terminations["stage"] = immediate
+            early = early | immediate
         timeout = self.reference_index >= self.reference.last_index
         self._reward = torch.nan_to_num(torch.where(finite, reward, 0.0), nan=0.0, posinf=0.0, neginf=0.0)
         self._metrics = metrics
@@ -456,12 +525,15 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             if name not in sums:
                 sums[name] = torch.zeros(self.num_envs, device=self.device)
             sums[name] += torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
-        self.extras = {"metrics": self._metrics, "reference_index": self.reference_index.clone()}
+        self.extras = {"metrics": self._metrics, "reference_index": self.reference_index.clone(),
+                       "terminations": self._terminations}
+        self._add_extras(self.extras)
         if bool(done.any()):
             length = self.episode_length_buf[done].clamp(min=1).float()
             log = {f"Episode/{name}": (values[done] / length).mean() for name, values in sums.items()}
             log["Episode/early_termination_fraction"] = self._early[done].float().mean()
             log["Episode/length"] = length.mean()
             log["Episode/final_phase"] = (self.reference_index[done].float() / self.reference.last_index).mean()
+            self._log_episodes(done, log)
             self.extras["log"] = log
         return self._reward

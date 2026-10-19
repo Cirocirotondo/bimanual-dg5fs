@@ -107,7 +107,7 @@ The per-frame targets derived from one Demonstration (Hand-base poses and Hand j
 _Avoid_: target trajectory, expert data, demo (unqualified)
 
 **Phase**:
-How far into the Reference an episode is, from 0 at its first frame to 1 at its last; the only part of the Reference the policy observes.
+How far into the Reference an episode is, from 0 at its first frame to 1 at its last; the only part of the Reference the policy observes. It advances one frame per step except during a Recovery, when it is frozen for the holding Hand and rewound for the lost one.
 _Avoid_: progress, time index
 
 **Reference state initialization**:
@@ -132,3 +132,39 @@ _Avoid_: canonical orientation, flip
 **Feasibility map**:
 For a regular grid of Object placements, whether the retargeted Reference can be executed: inverse kinematics converges, every joint stays clear of its limits and under its speed limit, and no Limb touches the other Limb or the Table. Each placement records the first criterion it fails.
 _Avoid_: reachability map, workspace (unqualified)
+
+**Grip point**:
+Where on the Object a Hand holds it (the fore-edge of the book's cover, the two short ends of the bag, each handle of the basin), expressed in the Object's frame so that it moves with the Object.
+_Avoid_: handle (unqualified), contact point, anchor
+
+**Hand loss**:
+A Hand's Grip point being out of its reach for several consecutive steps while the Reference says it holds the Object, judged on geometry alone (no contact sensing); the Hand is back once the Grip point stays within reach for several steps. Judged per Hand, so one Hand can lose the basin while the other still holds it.
+_Avoid_: drop (that is the Object leaving every Hand), slip, release (that is deliberate)
+
+**Forced release**:
+A training perturbation in which the environment opens one Hand for a short while, at a random time while the Object is held, so that a Hand loss happens that the policy did not choose.
+_Avoid_: impulse, push, disturbance (unqualified)
+
+**Failure-state initialization**:
+Starting a training episode in a failed state, such as one Hand holding the basin while the other has lost it, or the basin back on the Table with both Hands lifted, so that recovery is practised from its first step; the counterpart of Reference state initialization.
+_Avoid_: post-drop start, recovery reset
+
+**Recovery**:
+What follows a Hand loss while the Object is held: the holding Hand's Phase freezes and its target becomes keeping its own Grip point where it was, while the lost Hand's Phase rewinds to its Re-entry frame and replays its approach aimed at its Grip point where it now is; both Phases resume together once the lost Hand is back and the Object is again within the usual thresholds of the frozen frame, or the episode ends when the Recovery budget runs out. In training a Recovery only follows a Forced release or a Failure-state initialization; a Hand loss the policy caused ends the episode.
+_Avoid_: realignment (simtoolreal's name for the full-drop case), rollback, regrasp mode
+
+**Re-entry frame**:
+The frame of a Hand's approach whose palm pose, seen from the Object, is nearest the Hand's current pose; where that Hand's Phase restarts in a Recovery.
+_Avoid_: rollback frame, nearest frame
+
+**Step**:
+A sub-task of a Reference delimited by a state of the Objects: in the basin-and-cube Demonstration, step 1 puts the cube into the basin and step 2 lifts the basin.
+_Avoid_: stage (that is the Training stage), segment, subtask (unexpanded)
+
+**Step rewind**:
+What follows the cube being taken out of the lifted basin by the environment and coming to rest on the Table: a Set-down, then the Phase returns to 0 and the Reference is imitated again from its first frame, step 1 aimed at the cube where it now rests and step 2 at the basin where it was set down. Unlike a Recovery it keeps one Phase for both Hands and never rewinds to a frame other than 0. A cube the policy itself lets out of the basin ends the episode; in training a Step rewind follows only an environment-made removal (a Failure-state initialization or a mid-episode removal).
+_Avoid_: recovery (that is the Hand-loss case), rollback, restart (unqualified)
+
+**Set-down**:
+The reward-guided part of a Step rewind: with the Reference suspended, the policy is rewarded for bringing the basin back to its first-frame pose at rest and both Hands to their first-frame poses, within a fixed time, after which the Phase returns to 0; running out of time ends the episode.
+_Avoid_: put-down (the Demonstration's own final set-down), lowering
