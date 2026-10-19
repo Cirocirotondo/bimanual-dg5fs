@@ -128,11 +128,19 @@ BAG_LIFT_PARAMETERS = {
     "lift": 0.25,          # Hand-base lift [m]: the arms reach ~0.20 near full stretch, the bag's centre rises ~0.17
     "set_down": 0.005,     # set the bag down this much above where it was lifted from [m]
 }
-def spatula(side, pitch):
-    """Hand-base orientation of the scoop: palm up, the fingers pointing at the bag's centre,
-    tilted down by ``pitch`` [rad] so that the palm stays clear of the Table."""
-    fingers = np.array([-side_sign(side) * np.cos(pitch), 0.0, -np.sin(pitch)])
-    palm = np.array([-side_sign(side) * np.sin(pitch), 0.0, np.cos(pitch)])
+def approach(side, yaw=0.0):
+    """Horizontal heading of a Hand's fingers in the scoop: along the bag's length towards its centre
+    (``yaw`` 0), or turned by ``yaw`` [rad] towards -y (away from the Arm bases), for both Hands."""
+    return np.array([-side_sign(side) * np.cos(yaw), -np.sin(yaw), 0.0])
+
+
+def spatula(side, pitch, yaw=0.0):
+    """Hand-base orientation of the scoop: palm up, the fingers heading along ``approach(side, yaw)``
+    (yaw 0: at the bag's centre), tilted down by ``pitch`` [rad] so that the palm stays clear of the
+    Table."""
+    h, up = approach(side, yaw), np.array([0.0, 0.0, 1.0])
+    fingers = np.cos(pitch) * h - np.sin(pitch) * up
+    palm = np.sin(pitch) * h + np.cos(pitch) * up
     return np.column_stack([palm, np.cross(fingers, palm), fingers])
 
 
@@ -159,12 +167,19 @@ def bag_scoop(home, home_rotation, p):
     open_hand = {s: np.zeros(len(scene.HAND_JOINTS)) for s in scene.SIDES}
     flat = {s: scoop_hand(p, s, thumb=False) for s in scene.SIDES}
     closed = {s: scoop_hand(p, s) for s in scene.SIDES}
-    scoop = {s: spatula(s, np.radians(p["pitch_deg"])) for s in scene.SIDES}
+    # Yawing the fingers off the bag's length keeps the UR5e wrists away from their singularity: the
+    # Hand's finger axis is wrist_3's axis, and along the bag's length it is nearly parallel to wrist_1's
+    # (wrist_2 ~ 0.2 rad). The Hands still slide in along the length (into the room under the ends);
+    # the yaw turns each Hand about the point ``yaw_pivot`` out along its fingers, which stays where it
+    # was. Missing (older recordings' parameters): 0, the fingers along the length.
+    yaw = np.radians(p.get("yaw_deg", 0.0))
+    turn = {s: p.get("yaw_pivot", 0.0) * (approach(s) - approach(s, yaw)) for s in scene.SIDES}
+    scoop = {s: spatula(s, np.radians(p["pitch_deg"]), yaw) for s in scene.SIDES}
 
     def at(x, z, y=p["y"]):
         """``x``: the same for both Hands, or {side: x}."""
         x = x if isinstance(x, dict) else {s: x for s in scene.SIDES}
-        return {s: np.array([scene.BAG_XY[0] + side_sign(s) * x[s], y, z]) for s in scene.SIDES}
+        return {s: np.array([scene.BAG_XY[0] + side_sign(s) * x[s], y, z]) + turn[s] for s in scene.SIDES}
 
     low, high = p["z"], p["z"] + p["lift"]
     # Pushing both Hands in at once is an unstable balance: the bag slides towards one of them. So the
@@ -174,6 +189,13 @@ def bag_scoop(home, home_rotation, p):
     # The right Hand, sliding in against a bag already held, goes this much deeper to share the load.
     both_in = {"left": p["x"], "right": p["x"] - p["right_deeper"]}
     held = {s: both_in[s] - p["follow"] for s in scene.SIDES}
+    # Setting the bag down, the Hands move this much further apart than where they slid in, letting a
+    # bag that arches up between them flatten onto the Table. Missing (older recordings' parameters): 0.
+    placed = {s: both_in[s] + p.get("set_down_spread", 0.0) for s in scene.SIDES}
+    # The thumbs open over ``release_s``; the keyframes after it shift by its excess over 1 s (the
+    # original release), so the rest keeps its timing. Missing (older recordings' parameters): 1 s.
+    release = p.get("release_s", 1.0)
+    late = release - 1.0
     return [
         Keyframe(0.0, dict(home), open_hand, dict(home_rotation)),
         Keyframe(1.0, dict(home), open_hand, dict(home_rotation)),
@@ -185,12 +207,12 @@ def bag_scoop(home, home_rotation, p):
         Keyframe(10.0, at(both_in, low), closed, scoop),                     # the right thumb closes
         Keyframe(14.0, at(held, high), closed, scoop),                       # lift
         Keyframe(16.0, at(held, high), closed, scoop),                       # hold
-        Keyframe(19.5, at(both_in, low + p["set_down"]), closed, scoop),     # set it down
-        Keyframe(20.5, at(both_in, low + p["set_down"]), flat, scoop),       # thumbs off
-        Keyframe(22.0, at(p["x_clear"], low + p["set_down"]), flat, scoop),  # slide out
-        Keyframe(23.5, at(p["x_clear"], low + 0.08), open_hand, scoop),
-        Keyframe(26.0, dict(home), open_hand, dict(home_rotation)),
-        Keyframe(27.0, dict(home), open_hand, dict(home_rotation)),
+        Keyframe(19.5, at(placed, low + p["set_down"]), closed, scoop),      # set it down
+        Keyframe(19.5 + release, at(placed, low + p["set_down"]), flat, scoop),      # thumbs off
+        Keyframe(22.0 + late, at(p["x_clear"], low + p["set_down"]), flat, scoop),  # slide out
+        Keyframe(23.5 + late, at(p["x_clear"], low + 0.08), open_hand, scoop),
+        Keyframe(26.0 + late, dict(home), open_hand, dict(home_rotation)),
+        Keyframe(27.0 + late, dict(home), open_hand, dict(home_rotation)),
     ]
 
 
@@ -198,6 +220,9 @@ BAG_SCOOP_PARAMETERS = {
     "y": -0.58,            # Hand-base y: the fingers under the middle of the end's width
     "z": 0.06,             # Hand-base height: the fingertips ~4 cm up, by the rounded end's lower curve
     "pitch_deg": 10.0,     # fingers tilted down: the back of the Hand stays clear of the Table
+    "yaw_deg": 40.0,       # fingers turned off the bag's length towards -y: the UR5e wrist_2 stays >= 0.8 rad
+                           # from its singularity (0: ~0.17 rad, bag_lift_plain_1/_2)
+    "yaw_pivot": 0.11,     # ... about the point this far out along the fingers [m] (it keeps its place)
     "x_clear": 0.42,       # Hand-base distance from the bag's centre before sliding in
     "x": 0.32,             # ... with the fingers under the end (fingertips ~5 cm in from it)
     "follow": 0.02,        # how far the Hands close in while lifting [m]
@@ -210,6 +235,9 @@ BAG_SCOOP_PARAMETERS = {
     "thumb_4": 0.0,
     "lift": 0.20,          # [m]
     "set_down": 0.005,     # [m]
+    "set_down_spread": 0.04,  # the Hands move this much apart setting the bag down: it flattens onto the Table [m]
+    "release_s": 3.0,      # thumbs closed -> open after the set-down [s] (minimum jerk: the bulk of it in ~1.5 s,
+                           # peak ~1.6 rad/s; 1 s gave 4.8 rad/s, which the policies' thumbs could not follow)
 }
 SCRIPTS = {"bag_lift": (bag_lift, BAG_LIFT_PARAMETERS), "bag_lift_plain": (bag_scoop, BAG_SCOOP_PARAMETERS)}
 
