@@ -1,6 +1,7 @@
 import mujoco
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation as R
 
 from bimanual_dg5fs import scene
 
@@ -271,7 +272,7 @@ def _bag_held_by_its_ends(sealed=False):
     return spec.compile()
 
 
-@pytest.mark.parametrize("name", ["bag", "bag_sealed"])
+@pytest.mark.parametrize("name", ["bag", "bag_sealed", "bag_original"])
 def test_bag_rests_flat_on_the_table(name):
     model = scene.build_model(name)
     data = mujoco.MjData(model)
@@ -367,3 +368,146 @@ def test_plain_bag_leaves_room_under_its_ends_for_the_fingers():
             outer = np.abs(vertices[:, 0] - scene.BAG_XY[0]) >= scene.BAG_SIZE[0] / 2.0 - 1e-6
             lowest.append(vertices[outer, 2].min())
         assert min(lowest) - scene.TABLE_TOP_Z == pytest.approx(scene.BAG_END_LIFT, abs=1e-6)
+
+
+def test_original_bag_is_the_plain_bag_with_a_flat_underside():
+    plain, original = scene.build_model("bag"), scene.build_model("bag_original")
+    data = mujoco.MjData(original)
+    scene.reset_to_home(original, data)
+    assert not any(original.geom(g).name.startswith("bag_seam_") for g in range(original.ngeom))
+    for side in ("left", "right"):
+        end = original.geom(f"bag_end_{side}").id
+        mesh = original.geom_dataid[end]
+        start, count = original.mesh_vertadr[mesh], original.mesh_vertnum[mesh]
+        vertices = original.mesh_vert[start:start + count] @ data.geom_xmat[end].reshape(3, 3).T + data.geom_xpos[end]
+        assert vertices[:, 2].min() - scene.TABLE_TOP_Z == pytest.approx(0.0, abs=1e-6)   # no ramp under the end
+    for i in (0, scene.BAG_SEGMENTS - 1):                       # end segments are boxes again, not ramped prisms
+        assert original.geom(f"bag_{i}").type == mujoco.mjtGeom.mjGEOM_BOX
+        assert plain.geom(f"bag_{i}").type == mujoco.mjtGeom.mjGEOM_MESH
+    assert scene.OBJECT_JOINTS["bag_original"] == scene.OBJECT_JOINTS["bag"]
+    assert scene.object_joint_ranges("bag_original") == scene.object_joint_ranges("bag")
+    assert scene.object_metadata("bag_original")["bag"]["end_lift_m"] == 0.0
+    assert scene.object_metadata("bag")["bag"]["end_lift_m"] == scene.BAG_END_LIFT
+
+
+def _flex_contact_sides(model, data):
+    """Each contact of the flex bag as the set of its two sides: "bag_flex" or the other geom's body."""
+    return [{model.body(model.geom_bodyid[g]).name if g >= 0 else "bag_flex" for g in c.geom}
+            for c in data.contact[: data.ncon]]
+
+
+def test_flex_bag_is_a_soft_body_with_the_bags_size_and_mass_for_teleoperation_only():
+    model = scene.build_model("bag_flex")
+    data = mujoco.MjData(model)
+    scene.reset_to_home(model, data)
+    assert "bag_flex" in scene.OBJECTS and "bag_flex" in scene.FLEX_OBJECTS
+    assert "bag_flex" not in scene.BAGS                               # the training stack's bags
+    assert scene.OBJECT_JOINTS["bag_flex"] == () and scene.object_joint_ranges("bag_flex") == {}
+    with pytest.raises(KeyError):
+        model.joint("object_free")                                    # no rigid body "object"
+    assert model.nflex == 1 and model.flex_dim[0] == 3
+    assert model.nflexvert == np.prod(scene.BAG_FLEX_GRID)
+    assert model.body_mass[scene._bag_flex_bodies(model)].sum() == pytest.approx(scene.BAG_MASS)
+    vertices = scene.bag_flex_vertices(model, data)
+    np.testing.assert_allclose(vertices, data.flexvert_xpos[: model.nflexvert], atol=1e-12)
+    extent = vertices.max(axis=0) - vertices.min(axis=0) + 2.0 * scene.BAG_FLEX_RADIUS
+    np.testing.assert_allclose(extent, scene.BAG_SIZE, atol=1e-6)
+    np.testing.assert_allclose(vertices.min(axis=0)[2] - scene.BAG_FLEX_RADIUS, scene.TABLE_TOP_Z, atol=1e-6)
+    pose = scene.bag_flex_pose(model, vertices)
+    np.testing.assert_allclose(pose, [*scene.BAG_XY, scene.TABLE_TOP_Z + scene.BAG_SIZE[2] / 2.0, 0, 0, 0, 1], atol=1e-9)
+    info = scene.object_metadata("bag_flex")
+    assert info["teleoperation_only"] and info["object_joints"] == []
+    assert info["bag_flex"]["grid"] == list(scene.BAG_FLEX_GRID) and info["bag_flex"]["vertices"] == model.nflexvert
+    assert info["bag_flex"]["tetrahedra"] == model.nflexelem
+
+
+def test_flex_bag_pose_and_vertices_round_trip():
+    model = scene.build_model("bag_flex")
+    data = mujoco.MjData(model)
+    scene.reset_to_home(model, data)
+    turn = R.from_euler("zyx", (30.0, 10.0, -5.0), degrees=True)
+    rest = scene.bag_flex_vertices(model, data)
+    moved = turn.apply(rest - rest.mean(axis=0)) + (0.1, -0.5, 0.3)
+    scene.set_bag_flex_vertices(model, data, moved)
+    mujoco.mj_forward(model, data)
+    np.testing.assert_allclose(data.flexvert_xpos[: model.nflexvert], moved, atol=1e-12)
+    pose = scene.bag_flex_pose(model, scene.bag_flex_vertices(model, data))
+    np.testing.assert_allclose(pose[:3], (0.1, -0.5, 0.3), atol=1e-12)
+    assert (R.from_quat(pose[3:]) * turn.inv()).magnitude() < 1e-9
+
+
+def test_flex_bag_rests_on_the_table_without_sinking_or_drifting():
+    model = scene.build_model("bag_flex")
+    data = mujoco.MjData(model)
+    scene.reset_to_home(model, data)
+    top = scene.bag_flex_vertices(model, data)[:, 2].max()
+    for _ in range(500):  # 1 s: settles into the Table contact
+        mujoco.mj_step(model, data)
+    assert all(sides == {"bag_flex", "table"} for sides in _flex_contact_sides(model, data))
+    settled = scene.bag_flex_vertices(model, data)
+    for _ in range(1000):  # 2 s more: no drift, no creep
+        mujoco.mj_step(model, data)
+    vertices = scene.bag_flex_vertices(model, data)
+    assert np.abs(vertices - settled).max() < 5e-4
+    assert top - vertices[:, 2].max() < 0.003                                       # its own weight: ~2 mm
+    assert vertices[:, 2].min() - scene.BAG_FLEX_RADIUS > scene.TABLE_TOP_Z - 0.001  # sinks < 1 mm into the Table
+
+
+def _flex_bag_held(ends):
+    """The flex bag on the Table, without the Limbs; the vertices of each short end in ``ends`` ("right"
+    at -x, "left" at +x) are connected to a mocap holder at the centre of that end's face, which holds
+    the face level as a Hand would. Returns (model, {end: vertex indices of that face})."""
+    spec = mujoco.MjSpec()
+    spec.compiler.autolimits = True
+    scene._add_world(spec, "bag_flex")
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    vertices, bodies = scene.bag_flex_vertices(model, data), scene._bag_flex_bodies(model)
+    faces = {"right": np.flatnonzero(vertices[:, 0] < vertices[:, 0].min() + 1e-6),
+             "left": np.flatnonzero(vertices[:, 0] > vertices[:, 0].max() - 1e-6)}
+    for end in ends:
+        spec.worldbody.add_body(name=f"holder_{end}", mocap=True, pos=vertices[faces[end]].mean(axis=0))
+        for i in faces[end]:
+            spec.add_equality(type=mujoco.mjtEq.mjEQ_CONNECT, objtype=mujoco.mjtObj.mjOBJ_BODY,
+                              name1=model.body(bodies[i]).name, name2=f"holder_{end}")
+    return spec.compile(), faces
+
+
+def _lift(model, data, height=0.4, duration=1.0):
+    start = data.mocap_pos.copy()
+    steps = int(round(duration / model.opt.timestep))
+    for k in range(steps):
+        a = (k + 1) / steps
+        data.mocap_pos[:] = start + (0.0, 0.0, height * a * a * (3.0 - 2.0 * a))
+        mujoco.mj_step(model, data)
+
+
+def test_flex_bag_lifted_by_one_end_droops_by_the_calibrated_amount_and_settles():
+    model, faces = _flex_bag_held(("right",))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    _lift(model, data)
+    droop = lambda v: v[faces["right"], 2].mean() - v[faces["left"], 2].mean()
+    for _ in range(1000):  # 2 s
+        mujoco.mj_step(model, data)
+    settled = droop(scene.bag_flex_vertices(model, data))
+    for _ in range(500):  # 1 s more
+        mujoco.mj_step(model, data)
+    vertices = scene.bag_flex_vertices(model, data)
+    assert droop(vertices) == pytest.approx(scene.BAG_FLEX_DROOP, abs=0.015)         # bends, does not hang down
+    assert abs(droop(vertices) - settled) < 0.002                                  # damped: settled, not ringing
+    length = vertices[faces["left"], 0].mean() - vertices[faces["right"], 0].mean()
+    assert length > 0.9 * (scene.BAG_SIZE[0] - 2.0 * scene.BAG_FLEX_RADIUS)        # does not collapse
+
+
+def test_flex_bag_held_level_by_both_ends_sags_a_little():
+    model, faces = _flex_bag_held(("right", "left"))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    _lift(model, data)
+    for _ in range(1000):  # 2 s
+        mujoco.mj_step(model, data)
+    vertices = scene.bag_flex_vertices(model, data)
+    middle = np.abs(vertices[:, 0] - vertices[:, 0].mean()) < 0.03
+    ends = np.r_[faces["right"], faces["left"]]
+    assert 0.002 < vertices[ends, 2].mean() - vertices[middle, 2].mean() < 0.02

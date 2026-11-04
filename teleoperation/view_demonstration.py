@@ -47,7 +47,9 @@ class Playback:
                                 self.data_file[f"{side}_arm_q_{kind}"]))
             self.joints.append(([self.model.joint(f"{side}/{j}").qposadr[0] for j in scene.HAND_JOINTS],
                                 self.data_file[f"{side}_hand_q_{kind}"]))
-        self.object_adr = self.model.joint("object_free").qposadr[0]
+        # The flex bag (scene.FLEX_OBJECTS) is shown by its recorded vertices, any other Object by its pose.
+        self.vertices = self.data_file["object_vertices"] if object_name in scene.FLEX_OBJECTS else None
+        self.object_adr = None if self.vertices is not None else self.model.joint("object_free").qposadr[0]
         self.object = self.data_file["object_pose"]          # x y z qx qy qz qw
         self.object_joints = ([self.model.joint(j).qposadr[0] for j in object_joint_names(self.model)],
                               self.data_file["object_joint_q"]) if "object_joint_q" in self.data_file else None
@@ -58,8 +60,11 @@ class Playback:
     def show(self, i):
         for addresses, values in self.joints:
             self.data.qpos[addresses] = values[i]
-        x, y, z, qx, qy, qz, qw = self.object[i]
-        self.data.qpos[self.object_adr:self.object_adr + 7] = [x, y, z, qw, qx, qy, qz]
+        if self.vertices is not None:
+            scene.set_bag_flex_vertices(self.model, self.data, self.vertices[i])
+        else:
+            x, y, z, qx, qy, qz, qw = self.object[i]
+            self.data.qpos[self.object_adr:self.object_adr + 7] = [x, y, z, qw, qx, qy, qz]
         if self.object_joints is not None:
             self.data.qpos[self.object_joints[0]] = self.object_joints[1][i]
         for adr, poses in self.extra:

@@ -15,7 +15,9 @@ npz keys, per side (``right_`` / ``left_`` prefix):
   glove_ergonomics_deg (T,20), glove_valid (T,)
 shared: time (T,) monotonic seconds, object_pose (T,7), and for an articulated
   Object object_joint_q (T,k) in the order of the JSON's scene.object_joints, and
-  <name>_pose (T,7) for each of the Scene's other free bodies (JSON scene.extra_objects)
+  <name>_pose (T,7) for each of the Scene's other free bodies (JSON scene.extra_objects);
+  for the flex bag (teleoperation only) object_vertices (T,n,3) float32, its vertex positions in the
+  flex's vertex order (grid in JSON scene.bag_flex), and object_pose their centroid and best-fit rotation
 """
 import datetime
 import json
@@ -57,6 +59,8 @@ class DemonstrationRecorder:
         sample = {"time": now, "object_pose": measured["object"]}
         if len(measured.get("object_joints", ())):
             sample["object_joint_q"] = measured["object_joints"]
+        if "object_vertices" in measured:
+            sample["object_vertices"] = measured["object_vertices"].astype(np.float32)
         for name, pose in measured.get("extra_objects", {}).items():
             sample[f"{name}_pose"] = pose
         for side in SIDES:

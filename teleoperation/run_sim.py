@@ -8,6 +8,7 @@
     ... --object basin                                                         # two-handled basin instead of the cube
     ... --object book                                                          # hardcover book to open
     ... --object basin_cube                                                    # the basin and a cube to put in it
+    ... --object bag_flex                                                      # the coffee bag as a soft body (MuJoCo flex)
 
 Commands (type in this terminal, then Enter):
     c      engage / clutch both Limbs      lc / rc   engage / clutch the left / right Limb

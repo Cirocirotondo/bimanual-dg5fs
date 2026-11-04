@@ -59,6 +59,16 @@ in the middle and gives about 5 mm under a squeezing fingertip.
 It is six rigid segments joined by sprung bending and twisting joints (a true soft body
 could not be trained on), recorded as `object_joint_q`. `--object bag_sealed` adds a
 flat, rigid sealed seam (4 x 22 x 1 cm) beyond each short end, for the fingers to close on.
+`--object bag_original` is the plain bag without the ramp under its ends: the underside
+is flat up to the rounded ends, as a real sack lying on a table (teleoperation only, not trained on).
+`--object bag_flex` is the same bag (35 x 22 x 10 cm, 2.5 kg) as a true soft body, a MuJoCo flex
+(teleoperation only: the training stack cannot simulate it, so it cannot become a Reference). It is a
+7 x 4 x 3 grid of point masses split into 216 tetrahedra whose edges are soft constraints; held level
+by one short end the other end droops by about 11 cm, held by both ends it sags by about 6 mm. No
+self-contacts. Its Scene uses the CG solver capped at 40 iterations (`scene.py` `BAG_FLEX_*`) to stay
+in real time. It has no free joint: the `.npz` records `object_vertices` (T, 84, 3), and
+`object_pose` is their centroid with the rotation that best fits the rest shape;
+`view_demonstration` replays the vertices.
 
 **Scripted Demonstrations.** Without the gloves and camera, `teleoperation.scripted_demo`
 plays keyframed Hand-base poses and Hand joints through the same arm IK, Scene and

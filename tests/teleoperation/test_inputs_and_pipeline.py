@@ -151,3 +151,23 @@ def test_mock_session_with_the_bag_records_its_joints(tmp_path):
     assert len(info["scene"]["object_joints"]) == 2 * (scene.BAG_SEGMENTS - 1)
     data = np.load(next(tmp_path.glob("*.npz")))
     assert data["object_joint_q"].shape == (len(data["time"]), 2 * (scene.BAG_SEGMENTS - 1))
+
+
+def test_mock_session_with_the_flex_bag_records_its_vertices(tmp_path):
+    from teleoperation.view_demonstration import Playback
+    run_sim.main(["--source", "mock", "--headless", "--duration", "3", "--record", "--object", "bag_flex",
+                  "--output-dir", str(tmp_path)])
+    info = json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert info["scene"]["object"] == "bag_flex" and info["scene"]["teleoperation_only"]
+    assert info["scene"]["object_joints"] == []
+    assert info["scene"]["bag_flex"]["grid"] == list(scene.BAG_FLEX_GRID)
+    path = next(tmp_path.glob("*.npz"))
+    data = np.load(path)
+    n, vertices = len(data["time"]), int(np.prod(scene.BAG_FLEX_GRID))
+    assert data["object_vertices"].shape == (n, vertices, 3) and "object_joint_q" not in data
+    assert data["object_pose"].shape == (n, 7)
+    np.testing.assert_allclose(data["object_pose"][:, :3], data["object_vertices"].mean(axis=1), atol=1e-6)
+    playback = Playback(path, object_name="bag_flex")       # view_demonstration shows the recorded vertices
+    playback.show(n - 1)
+    np.testing.assert_allclose(scene.bag_flex_vertices(playback.model, playback.data), data["object_vertices"][-1],
+                               atol=1e-6)

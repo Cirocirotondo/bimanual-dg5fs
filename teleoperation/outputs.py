@@ -24,7 +24,9 @@ class SimOutput:
         self.qadr = {s: {"arm": [model.joint(f"{s}/{j}").qposadr[0] for j in scene.ARM_JOINTS],
                          "hand": [model.joint(f"{s}/{j}").qposadr[0] for j in scene.HAND_JOINTS]}
                      for s in scene.SIDES}
-        self.object_qadr = model.joint("object_free").qposadr[0]
+        # A soft Object (scene.FLEX_OBJECTS) has no free joint: its state is its vertices.
+        self.flex = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "bag_flex") >= 0
+        self.object_qadr = None if self.flex else model.joint("object_free").qposadr[0]
         # An articulated Object's joints (scene.OBJECT_JOINTS), e.g. the book's cover hinge.
         self.object_joint_qadr = [model.joint(j).qposadr[0] for j in object_joint_names(model)]
         # The Scene's other free bodies (scene.EXTRA_OBJECTS), e.g. the cube next to the basin.
@@ -44,7 +46,9 @@ class SimOutput:
     def measured(self):
         """{side: {"arm_q", "hand_q", "hand_base" (x y z qx qy qz qw)}, "object": (7,),
         "object_joints": (k,) the Object's joint positions (k = 0 for a rigid Object),
-        "extra_objects": {name: (7,)} the poses of the Scene's other free bodies}"""
+        "extra_objects": {name: (7,)} the poses of the Scene's other free bodies; for the flex bag
+        also "object_vertices": (n, 3) its vertex positions, and "object" is their centroid and the
+        rotation best fitting its rest shape (scene.bag_flex_pose)}"""
         out = {}
         for side in scene.SIDES:
             body = self.data.body(f"{side}/link_base")
@@ -53,8 +57,12 @@ class SimOutput:
                 "hand_q": self.data.qpos[self.qadr[side]["hand"]].copy(),
                 "hand_base": np.r_[body.xpos, body.xquat[1:], body.xquat[0]],
             }
-        q = self.data.qpos[self.object_qadr:self.object_qadr + 7]
-        out["object"] = np.r_[q[:3], q[4:7], q[3]]
+        if self.flex:
+            out["object_vertices"] = scene.bag_flex_vertices(self.model, self.data)
+            out["object"] = scene.bag_flex_pose(self.model, out["object_vertices"])
+        else:
+            q = self.data.qpos[self.object_qadr:self.object_qadr + 7]
+            out["object"] = np.r_[q[:3], q[4:7], q[3]]
         out["object_joints"] = self.data.qpos[self.object_joint_qadr].copy()
         out["extra_objects"] = {}
         for name, adr in self.extra_qadr.items():
@@ -72,5 +80,5 @@ def extra_object_names(model):
 def object_joint_names(model):
     """The Scene's Object joints besides its free joint, in scene.OBJECT_JOINTS order."""
     names = {model.joint(j).name for j in range(model.njnt)}
-    # Variants of one Object (bag, bag_sealed) share joint names: each joint once, in order.
+    # Variants of one Object (bag, bag_sealed, bag_original) share joint names: each joint once, in order.
     return list(dict.fromkeys(j for joints in scene.OBJECT_JOINTS.values() for j in joints if j in names))

@@ -93,8 +93,12 @@ _Avoid_: environment, env, world
 The work surface the Limbs act on in the Scene.
 
 **Object**:
-A free body in the Scene that the Hands manipulate, chosen per run: a 15 cm cube (default), a basin with two handles, to be lifted by its handles, a hardcover book, to be opened, the basin with a cube beside it, to put the cube in the basin and lift both, or a coffee bag (an industrial 2.5 kg bag of coffee, 35 × 22 × 10 cm, lying flat; in two variants, with or without flat sealed seams at its short ends), to be lifted by its short ends so that it sags in the middle (it is articulated too: rigid segments along its length joined by sprung joints, standing in for a soft body); the book is articulated (its front cover turns on a hinge along the spine), and with the cube the basin is the Object and the cube an extra free body recorded alongside it.
+A free body in the Scene that the Hands manipulate, chosen per run: a 15 cm cube (default), a basin with two handles, to be lifted by its handles, a hardcover book, to be opened, the basin with a cube beside it, to put the cube in the basin and lift both, or a coffee bag (an industrial 2.5 kg bag of coffee, 35 × 22 × 10 cm, lying flat; in three variants: with flat sealed seams at its short ends, without them and with the underside of its ends raised for a finger to slide under, or without either), to be lifted by its short ends so that it sags in the middle (it is articulated too: rigid segments along its length joined by sprung joints, standing in for a soft body); the book is articulated (its front cover turns on a hinge along the spine), and with the cube the basin is the Object and the cube an extra free body recorded alongside it. In teleoperation only, the coffee bag can also be the Flex bag.
 _Avoid_: cube (unqualified), box
+
+**Flex bag**:
+The coffee bag as a true soft body (`bag_flex`), **for teleoperation only**: a MuJoCo flex with the bag's size and mass, a grid of point masses split into tetrahedra whose edges are held by soft, critically damped constraints, so that lifted by one short end it bends without hanging down. The training stack cannot simulate it, so no Reference, Task environment or policy uses it. It has no rigid body or joints: it is recorded by its vertex positions, and its pose is their centroid with the rotation that best fits its rest shape.
+_Avoid_: soft bag (unqualified), deformable bag, bag (unqualified: that is the articulated one)
 
 **Task environment**:
 A training environment built on top of the Scene that adds observations, actions, resets and rewards for one task.

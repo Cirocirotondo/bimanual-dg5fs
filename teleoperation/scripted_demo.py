@@ -329,7 +329,8 @@ def hand_object_contacts(model, data):
     force = {s: 0.0 for s in scene.SIDES}
     wrench = np.zeros(6)
     for i, c in enumerate(data.contact[: data.ncon]):
-        names = [model.body(model.geom_bodyid[g]).name for g in (c.geom1, c.geom2)]
+        # A flex Object's side of a contact has no geom (-1) but its flex (the flex bag).
+        names = [model.body(model.geom_bodyid[g]).name if g >= 0 else "bag_flex" for g in c.geom]
         sides = [n.split("/", 1)[0] for n in names]
         is_object = [n == "object" or n.startswith(("bag_", "book_")) for n in names]
         for side in scene.SIDES:

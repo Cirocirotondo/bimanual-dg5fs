@@ -74,11 +74,12 @@ TABLE_TOP_Z = 0.02
 TABLE_SIZE = (1.6, 1.4, 0.75)          # x (along the Arms), y, height [m]
 TABLE_CENTER_XY = (0.0, -0.3)
 
-# Object: one per run, chosen by name. Every one is the body "object" with the
-# free joint "object_free"; an articulated Object adds the joints in OBJECT_JOINTS,
-# and a Scene with more than one free body adds the bodies in EXTRA_OBJECTS, each
-# with the free joint "<name>_free".
-OBJECTS = ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed")
+# Object: one per run, chosen by name. Every rigid or articulated one is the body
+# "object" with the free joint "object_free"; an articulated Object adds the joints in
+# OBJECT_JOINTS, and a Scene with more than one free body adds the bodies in EXTRA_OBJECTS,
+# each with the free joint "<name>_free". A soft Object (FLEX_OBJECTS) has no body "object":
+# it is a MuJoCo flex whose vertices are bodies of their own (see bag_flex below).
+OBJECTS = ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed", "bag_original", "bag_flex")
 
 # cube: 15 cm cube resting on the Table between the two palms at Home.
 OBJECT_SIZE = 0.15                     # edge length [m]
@@ -134,7 +135,9 @@ BOOK_FRICTION = (1.5, 0.01, 0.0001)
 # opens between two boxes, and each short end (where the Hands grasp) is rounded by a
 # half elliptic cylinder (a convex mesh). The plain bag closes like a real sack: the underside of
 # its end segments ramps up by BAG_END_LIFT towards the end (a convex mesh too), leaving the room a
-# finger slides under; bag_sealed keeps square ends behind its seams. The body "object" is the segment left of the centre,
+# finger slides under; bag_sealed keeps square ends behind its seams. bag_original is the plain bag
+# without that ramp (flat underside up to its rounded ends).
+# The body "object" is the segment left of the centre,
 # with its frame at the centre of the bag's underside. bag_sealed adds a flat
 # sealed seam (BAG_SEAM, rigid) beyond each short end, for the fingers to close on.
 BAG_XY = BASIN_XY
@@ -145,6 +148,7 @@ BAG_SEAM = (0.04, 0.22, 0.01)          # beyond each short end: length, width, t
 BAG_SEAM_MASS = 0.03                   # each
 BAG_END_ROUND = 0.025                  # each short end is rounded: a half elliptic cylinder as tall as the bag, sticking out this far [m]
 BAG_END_LIFT = 0.025                   # the plain bag's end segments: their underside ramps up to this far off the Table at the end [m]
+BAGS = ("bag", "bag_sealed", "bag_original")
 BAG_SAG = 0.04                         # centre sag lifted by its end segments, held level [m] (calibration target)
 BAG_SQUEEZE = 0.005                    # fingertip sinking at about 10 N [m] (calibration target)
 BAG_BEND_STIFFNESS = 1.42              # [N m/rad] per junction, calibrated to BAG_SAG (bends up to 9 deg)
@@ -156,9 +160,38 @@ BAG_TWIST_RANGE_DEG = (-30.0, 30.0)
 BAG_SOLREF = (0.143, 1.0)              # contact time constant [s] and damping ratio, calibrated to BAG_SQUEEZE
 BAG_SOLIMP = (0.9, 0.95, 0.001, 0.5, 2.0)
 _BAG_JUNCTIONS = range(BAG_SEGMENTS - 1)
+
+# bag_flex: the same bag (BAG_SIZE, BAG_MASS, where the other bags lie) as a true soft body, a
+# MuJoCo flex: a BAG_FLEX_GRID of point masses filling the box, split into tetrahedra. FOR
+# TELEOPERATION ONLY: the training stack cannot simulate a flex, so it is neither in BAGS nor
+# trained on. Each vertex is a body "bag_flex_<i>" on three slide joints along the world axes
+# (no body "object", no free joint, no OBJECT_JOINTS); its state is the vertex positions.
+# Stiffness comes from the tetrahedra's edges held at their rest length by soft equality
+# constraints (BAG_FLEX_EDGE_SOLREF), not from <elasticity>: the constraint solver is implicit
+# and critically damped, while <elasticity> is explicit at the Scene's 2 ms step (with 84
+# vertices of 30 g it diverges above a Young modulus of ~3e4 Pa or with any damping over 1e-4 s,
+# and at 3e4 Pa it swings by +-8 cm, at four times the cost). The time constant is calibrated so
+# that, lifted by one short end held level, the free end droops by BAG_FLEX_DROOP: it bends
+# clearly without hanging down; held level by both ends it sags by about 6 mm. No contacts
+# within the flex (selfcollide none): a bag this full never folds onto itself.
+FLEX_OBJECTS = ("bag_flex",)
+BAG_FLEX_GRID = (7, 4, 3)              # vertices along length, width, height: 6 x 3 x 2 cells, 84 vertices, 216 tetrahedra
+BAG_FLEX_RADIUS = 0.003                # collision thickness around the elements [m], inside BAG_SIZE
+BAG_FLEX_DROOP = 0.11                  # free end's drop lifted by the other end, held level [m] (calibration target)
+BAG_FLEX_EDGE_SOLREF = (0.015, 1.0)    # edge constraints: time constant [s] and damping ratio, calibrated to BAG_FLEX_DROOP
+BAG_FLEX_SOLREF = (0.01, 1.0)          # contacts: the flex itself gives way, so they are stiffer than the articulated bags'
+BAG_FLEX_FRICTION = (1.0, 0.005, 0.0001)
+BAG_FLEX_CONDIM = 4                    # sliding and torsional friction: a pinch at one end holds the bag against turning
+# Solver for a Scene with the flex bag: Newton factorises all 304 dofs (5 ms a step with a Hand
+# squeezing the bag, ~700 constraint rows); CG capped at 40 iterations stays under 1 ms a step,
+# so teleoperation keeps real time at 50 Hz, and lifts the bag the same way.
+BAG_FLEX_SOLVER = mujoco.mjtSolver.mjSOL_CG
+BAG_FLEX_ITERATIONS = 40
+BAG_FLEX_TOLERANCE = 1e-6
 OBJECT_JOINTS = {"cube": (), "basin": (), "book": ("book_cover_hinge",), "basin_cube": (),
                  **{name: tuple(f"bag_{kind}_{j}" for j in _BAG_JUNCTIONS for kind in ("bend", "twist"))
-                    for name in ("bag", "bag_sealed")}}
+                    for name in BAGS},
+                 "bag_flex": ()}
 
 # basin_cube: the basin where the basin-only Scene has it (the Object), and the
 # 15 cm cube (the extra body "cube") on the Table between it and the Arm bases,
@@ -216,6 +249,9 @@ def _add_world(spec, object_name):
 
     if object_name not in OBJECTS:
         raise ValueError(f"unknown Object {object_name!r}; choose one of {OBJECTS}")
+    if object_name == "bag_flex":
+        _add_bag_flex(spec)
+        return
     obj = spec.worldbody.add_body(name="object")
     obj.add_freejoint(name="object_free")
     if object_name == "cube":
@@ -237,7 +273,7 @@ def _add_world(spec, object_name):
         _add_book(obj)
     else:
         obj.pos = (BAG_XY[0], BAG_XY[1], TABLE_TOP_Z)
-        _add_bag(spec, obj, sealed=object_name == "bag_sealed")
+        _add_bag(spec, obj, sealed=object_name == "bag_sealed", end_lift=bag_end_lift(object_name))
         # The Table keeps its own hard contact with the soft bag, which would otherwise sink into it.
         spec.geom("table").priority = 1
         # No contacts within the bag: the joint cylinders beside the root segment overlap, and a
@@ -248,10 +284,17 @@ def _add_world(spec, object_name):
                 spec.add_exclude(name=f"{a}__{b}", bodyname1=a, bodyname2=b)
 
 
-def _add_bag(spec, body, sealed):
+def bag_end_lift(object_name):
+    """How far the underside of a bag's end segments ramps up off the Table at the end [m]:
+    BAG_END_LIFT for the plain bag, 0 for bag_sealed (square ends behind its seams) and bag_original."""
+    return BAG_END_LIFT if object_name == "bag" else 0.0
+
+
+def _add_bag(spec, body, sealed, end_lift=None):
     """The bag in the frame of its centre-left segment ("object"): origin at the centre of the
     bag's underside. Segments i = 0 .. BAG_SEGMENTS-1 run along +x; the chain branches from
-    the root towards both ends."""
+    the root towards both ends. ``end_lift`` (default: the plain bag's BAG_END_LIFT, 0 sealed)
+    is the end segments' underside rise at the end."""
     box = mujoco.mjtGeom.mjGEOM_BOX
     kraft, seam_rgba = (0.60, 0.46, 0.30, 1.0), (0.45, 0.34, 0.22, 1.0)
     length, width, height = BAG_SIZE
@@ -260,7 +303,7 @@ def _add_bag(spec, body, sealed):
     root = BAG_SEGMENTS // 2 - 1
     soft = {"solref": BAG_SOLREF, "solimp": BAG_SOLIMP}
 
-    lift = 0.0 if sealed else BAG_END_LIFT          # the end segments' underside rise at the end
+    lift = (0.0 if sealed else BAG_END_LIFT) if end_lift is None else end_lift
     ends_at = (0, BAG_SEGMENTS - 1)
 
     def add_segment(parent, i, pos, sign):
@@ -321,6 +364,66 @@ def _add_bag(spec, body, sealed):
                          size=(seam_length / 2.0, seam_width / 2.0, seam_thickness / 2.0),
                          pos=(sign * (segment + BAG_END_ROUND + seam_length / 2.0), 0.0, 0.0), mass=BAG_SEAM_MASS,
                          rgba=seam_rgba, **soft)
+
+
+def _bag_flex_xml():
+    """The flex bag as MJCF: a <flexcomp> grid centred on the origin, the outer faces of its
+    elements (radius included) on the faces of BAG_SIZE. MjSpec has no flexcomp (only the low-level
+    flex it expands to), so it is parsed from XML and attached to the Scene."""
+    spacing = [(size - 2.0 * BAG_FLEX_RADIUS) / (n - 1) for size, n in zip(BAG_SIZE, BAG_FLEX_GRID)]
+    numbers = lambda values: " ".join(f"{v:.6g}" for v in values)
+    return f"""<mujoco><worldbody>
+  <flexcomp name="bag_flex" type="grid" dim="3" count="{numbers(BAG_FLEX_GRID)}" spacing="{numbers(spacing)}"
+            radius="{BAG_FLEX_RADIUS}" mass="{BAG_MASS}" rgba="0.60 0.46 0.30 1">
+    <contact condim="{BAG_FLEX_CONDIM}" friction="{numbers(BAG_FLEX_FRICTION)}" solref="{numbers(BAG_FLEX_SOLREF)}"
+             selfcollide="none" internal="false"/>
+    <edge equality="true" solref="{numbers(BAG_FLEX_EDGE_SOLREF)}"/>
+  </flexcomp>
+</worldbody></mujoco>"""
+
+
+def _add_bag_flex(spec):
+    """The flex bag lying flat where the other bags lie, its long side between the Hands, and the
+    solver it needs to stay in real time."""
+    spec.option.solver = BAG_FLEX_SOLVER
+    spec.option.iterations = BAG_FLEX_ITERATIONS
+    spec.option.tolerance = BAG_FLEX_TOLERANCE
+    frame = spec.worldbody.add_frame(name="bag_flex_frame")
+    frame.pos = (BAG_XY[0], BAG_XY[1], TABLE_TOP_Z + BAG_SIZE[2] / 2.0)
+    spec.attach(mujoco.MjSpec.from_string(_bag_flex_xml()), prefix="", frame=frame)
+
+
+def _bag_flex_bodies(model):
+    """The flex bag's vertex bodies, in vertex order."""
+    flex = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "bag_flex")
+    return model.flex_vertbodyid[model.flex_vertadr[flex]:model.flex_vertadr[flex] + model.flex_vertnum[flex]]
+
+
+def _bag_flex_vertex_qpos(model):
+    """(n, 3) qpos addresses of the flex bag's vertices: each vertex body hangs from the world on
+    three slide joints along x, y, z, so its position is its body_pos plus those three qpos."""
+    return np.array([model.jnt_qposadr[model.body_jntadr[b]:model.body_jntadr[b] + 3] for b in _bag_flex_bodies(model)])
+
+
+def bag_flex_vertices(model, data):
+    """(n, 3) world positions of the flex bag's vertices, read from data.qpos (current after mj_step)."""
+    return model.body_pos[_bag_flex_bodies(model)] + data.qpos[_bag_flex_vertex_qpos(model)]
+
+
+def set_bag_flex_vertices(model, data, vertices):
+    """Puts the flex bag's vertices at ``vertices`` (n, 3) world positions (call mj_forward after)."""
+    data.qpos[_bag_flex_vertex_qpos(model)] = np.asarray(vertices) - model.body_pos[_bag_flex_bodies(model)]
+
+
+def bag_flex_pose(model, vertices):
+    """The flex bag's pose as x y z qx qy qz qw: the centroid of ``vertices`` (n, 3) and the rotation
+    that best maps the rest shape onto them (Kabsch). At rest it is the other bags' Object frame
+    lifted to mid-height, axes along the bag's length, width and height."""
+    rest = model.body_pos[_bag_flex_bodies(model)]
+    rest = rest - rest.mean(axis=0)
+    centroid = np.mean(vertices, axis=0)
+    rotation, _ = R.align_vectors(np.asarray(vertices) - centroid, rest)
+    return np.r_[centroid, rotation.as_quat()]
 
 
 def _add_book(body):
@@ -428,13 +531,14 @@ def book_model():
     return spec.compile()
 
 
-def bag_model(sealed=False):
-    """The bag alone, compiled (like book_model): body "object" (free) and the segment chain."""
+def bag_model(sealed=False, end_lift=None):
+    """The bag alone, compiled (like book_model): body "object" (free) and the segment chain
+    (``end_lift`` as in _add_bag)."""
     spec = mujoco.MjSpec()
     spec.compiler.autolimits = True
     body = spec.worldbody.add_body(name="object")
     body.add_freejoint(name="object_free")
-    _add_bag(spec, body, sealed)
+    _add_bag(spec, body, sealed, end_lift)
     return spec.compile()
 
 
@@ -443,7 +547,8 @@ def object_joint_ranges(object_name):
     names = OBJECT_JOINTS[object_name]
     if not names:
         return {}
-    model = {"book": book_model, "bag": bag_model, "bag_sealed": lambda: bag_model(sealed=True)}[object_name]()
+    model = {"book": book_model, "bag": bag_model, "bag_sealed": lambda: bag_model(sealed=True),
+             "bag_original": lambda: bag_model(end_lift=0.0)}[object_name]()
     return {name: tuple(float(v) for v in model.joint(name).range) for name in names}
 
 
@@ -457,15 +562,26 @@ def object_metadata(object_name):
                 "book": {"width_m": BOOK_WIDTH, "length_m": BOOK_LENGTH,
                          "pages_thickness_m": BOOK_PAGES_THICKNESS, "board_m": BOOK_BOARD,
                          "square_m": BOOK_SQUARE, "hinge_range_deg": list(BOOK_HINGE_RANGE_DEG)}}
-    if object_name in ("bag", "bag_sealed"):
+    if object_name in BAGS:
         return {"object": object_name, "object_mass_kg": BAG_MASS,
                 "object_joints": list(OBJECT_JOINTS[object_name]),
                 "bag": {"size_m": list(BAG_SIZE), "segments": BAG_SEGMENTS,
                         "seam_m": list(BAG_SEAM) if object_name == "bag_sealed" else None,
+                        "end_lift_m": bag_end_lift(object_name),
                         "bend_stiffness_nm_per_rad": BAG_BEND_STIFFNESS,
                         "twist_stiffness_nm_per_rad": BAG_TWIST_STIFFNESS,
                         "bend_range_deg": list(BAG_BEND_RANGE_DEG), "twist_range_deg": list(BAG_TWIST_RANGE_DEG),
                         "contact_solref": list(BAG_SOLREF)}}
+    if object_name == "bag_flex":
+        cells = np.subtract(BAG_FLEX_GRID, 1)
+        return {"object": "bag_flex", "object_mass_kg": BAG_MASS, "object_joints": [], "teleoperation_only": True,
+                "bag_flex": {"size_m": list(BAG_SIZE), "grid": list(BAG_FLEX_GRID),
+                             "vertices": int(np.prod(BAG_FLEX_GRID)), "tetrahedra": int(6 * np.prod(cells)),
+                             "radius_m": BAG_FLEX_RADIUS, "stiffness": "edge equality constraints",
+                             "edge_solref": list(BAG_FLEX_EDGE_SOLREF), "droop_m": BAG_FLEX_DROOP,
+                             "contact_solref": list(BAG_FLEX_SOLREF), "friction": list(BAG_FLEX_FRICTION),
+                             "condim": BAG_FLEX_CONDIM, "selfcollide": False,
+                             "solver": {"type": "CG", "iterations": BAG_FLEX_ITERATIONS, "tolerance": BAG_FLEX_TOLERANCE}}}
     basin = {"object": object_name, "object_mass_kg": BASIN_MASS,
              "basin": {"top_radius_m": BASIN_TOP_RADIUS, "bottom_radius_m": BASIN_BOTTOM_RADIUS,
                        "height_m": BASIN_HEIGHT, "wall_m": BASIN_WALL,
@@ -547,6 +663,8 @@ def _add_resting_contact_excludes(spec):
         data.qpos[:] = qpos
         mujoco.mj_forward(model, data)
         for c in data.contact[: data.ncon]:
+            if min(c.geom) < 0:        # a flex Object's contact: not between two Limb bodies
+                continue
             b1, b2 = model.geom_bodyid[c.geom1], model.geom_bodyid[c.geom2]
             side = _limb_of(model, b1)
             if side is not None and side == _limb_of(model, b2):
