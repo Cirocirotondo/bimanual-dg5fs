@@ -325,6 +325,13 @@ class GraspRecovery:
         # A release at the start frame (Failure-state initialization) opens the Hand from the first step.
         self._trigger_releases()
 
+    def force_release(self, env_ids, hand):
+        """Schedule a Forced release of Hand ``hand`` (0 left, 1 right; ``(M,)`` or a number) in envs
+        ``env_ids`` at their current frame: it starts with the next step (Task evaluation triggers it
+        from the state of the basin rather than at a frame)."""
+        self.release_frame[env_ids] = self.env.reference_index[env_ids]
+        self.release_hand[env_ids] = torch.as_tensor(hand, dtype=torch.long, device=self.env.device)
+
     def _trigger_releases(self):
         due = (self.release_frame >= 0) & (self.env.reference_index >= self.release_frame)
         cfg = self.cfg

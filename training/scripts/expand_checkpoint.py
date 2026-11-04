@@ -17,6 +17,8 @@ loads it without one) and iteration 0, so the stage-2 run counts from 0.
     ... expand_checkpoint.py <stage-2 basin model_N.pt> <out>/model_0.pt --object basin --recovery
     # a basin_cube policy to the Step rewind's 242 observations (train with --set rewind_enabled=true)
     ... expand_checkpoint.py <stage-2 basin_cube model_N.pt> <out>/model_0.pt --object basin_cube --rewind
+    # ... to rewind_mode "reverse"'s 243 (train with --set rewind_enabled=true --set rewind_mode=reverse)
+    ... expand_checkpoint.py <stage-2 basin_cube model_N.pt> <out>/model_0.pt --object basin_cube --rewind reverse
 
 The size is stage 2's with the given Object: 223 for the cube and the basin, 231
 for the book (its hinge and cover lip are appended after the rigid Objects' layout),
@@ -24,7 +26,8 @@ for the book (its hinge and cover lip are appended after the rigid Objects' layo
 --recovery adds grasp recovery's 10 (per Limb its Grip point in its Hand-base frame, its
 lost bit and its own Phase; motion_imitation_cfg.RECOVERY_OBSERVATIONS_PER_LIMB), last:
 233 for the basin, the only Object it supports. --rewind adds the Step rewind's Set-down bit (1;
-motion_imitation_cfg.REWIND_OBSERVATIONS), last: 242 for basin_cube, the only Object it supports.
+motion_imitation_cfg.REWIND_OBSERVATIONS), last: 242 for basin_cube, the only Object it supports;
+--rewind reverse its two bits (reversing, returning; docs/adr/0006): 243.
 """
 import argparse
 from pathlib import Path
@@ -54,14 +57,17 @@ def main():
     parser.add_argument("--object", default="cube", help="stage 2's Object, which sets the size (default cube)")
     parser.add_argument("--recovery", action="store_true",
                         help="with grasp recovery's observations (recovery_enabled; the basin only)")
-    parser.add_argument("--rewind", action="store_true",
-                        help="with the Step rewind's Set-down bit (rewind_enabled; basin_cube only)")
+    parser.add_argument("--rewind", nargs="?", const="setdown", default=None, choices=("setdown", "reverse"),
+                        metavar="MODE",
+                        help="with the Step rewind's bits (rewind_enabled; basin_cube only): the Set-down bit "
+                             "(MODE setdown, the default) or the reversing and returning bits (MODE reverse)")
     args = parser.parse_args()
 
     if args.observations is None:
         from bimanual_training.motion_imitation_cfg import object_observation_space
 
-        args.observations = object_observation_space(args.object, args.recovery, args.rewind)
+        args.observations = object_observation_space(args.object, args.recovery, args.rewind is not None,
+                                                     args.rewind or "setdown")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     old = expand(checkpoint["actor_state_dict"], args.observations)
     expand(checkpoint["critic_state_dict"], args.observations)

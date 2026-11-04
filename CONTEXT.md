@@ -166,9 +166,33 @@ A sub-task of a Reference delimited by a state of the Objects: in the basin-and-
 _Avoid_: stage (that is the Training stage), segment, subtask (unexpanded)
 
 **Step rewind**:
-What follows the cube being taken out of the lifted basin by the environment and coming to rest on the Table: a Set-down, then the Phase returns to 0 and the Reference is imitated again from its first frame, step 1 aimed at the cube where it now rests and step 2 at the basin where it was set down. Unlike a Recovery it keeps one Phase for both Hands and never rewinds to a frame other than 0. A cube the policy itself lets out of the basin ends the episode; in training a Step rewind follows only an environment-made removal (a Failure-state initialization or a mid-episode removal).
+What follows the cube being taken out of the lifted basin by the environment and coming to rest on the Table: a Reversal, then a Return home, then the Phase restarts at 0 and the Reference is imitated again from its first frame, step 1 aimed at the cube where it now rests and step 2 at the basin where it was placed. It keeps one Phase for both Hands. A cube the policy itself lets out of the basin ends the episode; in training a Step rewind follows only an environment-made removal (a Failure-state initialization or a mid-episode removal).
 _Avoid_: recovery (that is the Hand-loss case), rollback, restart (unqualified)
 
-**Set-down**:
-The reward-guided part of a Step rewind: with the Reference suspended, the policy is rewarded for bringing the basin back to its first-frame pose at rest and both Hands to their first-frame poses, within a fixed time, after which the Phase returns to 0; running out of time ends the episode.
-_Avoid_: put-down (the Demonstration's own final set-down), lowering
+**Restart initialization**:
+Starting a training episode in the state a Step rewind leaves when the Phase restarts at 0: the Limbs and the basin as at the first frame, the cube put on the Table away from where the Demonstration has it, and the Reference aimed at the cube where it lies; the episode then goes on as one after a Step rewind, so that the displaced cube grasp is practised without first going through a removal, a Reversal and a Return home.
+_Avoid_: restart (unqualified), rewind start, displaced start
+
+**Reversal**:
+The first part of a Step rewind: the Phase runs backward through the Reference, at twice the Demonstration's speed, from the frame of the removal to just before the basin grasp, so that the policy imitates the lift and the basin grasp in reverse (basin placed, handles released) with the ordinary imitation rewards; the cube is ignored. Losing the reversed Reference ends the episode as losing the forward one does.
+_Avoid_: backward playback, set-down (the old reward-guided mechanism), undo
+
+**Return home**:
+The second part of a Step rewind: with the Reference suspended and no Object term, the policy is rewarded for bringing both Hands to their first-frame poses with open fingers, within a fixed time, after which the Phase restarts at 0; running out of time ends the episode.
+_Avoid_: homing, reset (that is the environment's), set-down
+
+**Teacher**:
+A policy trained with the Phase and the recovery state (lost bits, per-Hand Phases) in its observation: information the environment computes and a robot cannot sense.
+_Avoid_: expert, privileged policy (unexpanded), oracle
+
+**Student**:
+A policy that observes only what the robot can sense (both Limbs' joints, targets, palms and fingertips, the Object's pose and Grip points in the Hand-base frames) and keeps a memory of the episode in a recurrent state, from which it must infer where it is in the task and whether a Hand has lost its grip.
+_Avoid_: deployable policy, blind policy
+
+**Distillation**:
+Training a Student to reproduce a Teacher's actions: the Student drives the environment, the Teacher labels every visited state with its own mean action, and the Student is fitted to those labels (DAgger); optionally the Student's memory is also trained to reconstruct the Teacher's privileged inputs (Phase, lost bits).
+_Avoid_: behaviour cloning (that is the offline variant), imitation (that is what the Teacher does with the Reference)
+
+**Task evaluation**:
+Judging a policy by what happened to the Object and when, not by frame-by-frame agreement with the Reference: the basin grasped by both Hands, lifted high enough for long enough, set down near the Reference's final pose within a time budget, and after a Forced release re-grasped and lifted again; the resemblance to the Reference is reported separately, after dynamic time warping, as information.
+_Avoid_: time-aligned evaluation (that is the Teacher's), success rate (unqualified)

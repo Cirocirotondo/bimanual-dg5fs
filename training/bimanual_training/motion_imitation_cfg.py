@@ -41,15 +41,24 @@ EXTRA_OBJECT_OBSERVATIONS_PER_LIMB = 3 + 6
 # Hand-base frame (3), its lost bit (1) and its own Phase (1), which differs from the observed
 # Phase only for the lost Hand of a Recovery.
 RECOVERY_OBSERVATIONS_PER_LIMB = 3 + 1 + 1
-# The Step rewind (rewind_enabled, basin_cube) appends, very last, one value for both Limbs: the
-# Set-down bit (1 while a Set-down is in progress).
+# The Step rewind (rewind_enabled, basin_cube) appends, very last, for both Limbs: in rewind_mode
+# "setdown" the Set-down bit (1 while a Set-down is in progress); in rewind_mode "reverse"
+# (docs/adr/0006) two bits, reversing (1 during the Reversal) and returning (1 during the Return home).
 REWIND_OBSERVATIONS = 1
+REWIND_MODES = {"setdown": REWIND_OBSERVATIONS, "reverse": 2}
 
 
-def object_observation_space(object_name, recovery_enabled=False, rewind_enabled=False):
+def rewind_observations(rewind_mode="setdown"):
+    """The number of Step-rewind observations (bits) appended in ``rewind_mode``."""
+    if rewind_mode not in REWIND_MODES:
+        raise ValueError(f"rewind_mode {rewind_mode!r}: one of {tuple(REWIND_MODES)}")
+    return REWIND_MODES[rewind_mode]
+
+
+def object_observation_space(object_name, recovery_enabled=False, rewind_enabled=False, rewind_mode="setdown"):
     """Training stage 2's observation size with the Object ``object_name`` (bimanual_dg5fs.scene.OBJECTS),
-    with grasp recovery's observations when ``recovery_enabled`` and the Step rewind's when
-    ``rewind_enabled``."""
+    with grasp recovery's observations when ``recovery_enabled`` and the Step rewind's (in ``rewind_mode``)
+    when ``rewind_enabled``."""
     size = 2 * OBSERVATIONS_PER_LIMB + 1 + 2 * OBJECT_OBSERVATIONS_PER_LIMB
     joints = len(scene.OBJECT_JOINTS[object_name])
     if joints:
@@ -58,8 +67,37 @@ def object_observation_space(object_name, recovery_enabled=False, rewind_enabled
     if recovery_enabled:
         size += 2 * RECOVERY_OBSERVATIONS_PER_LIMB
     if rewind_enabled:
-        size += REWIND_OBSERVATIONS
+        size += rewind_observations(rewind_mode)
     return size
+
+
+def student_observation_layout(object_name=None, recovery_enabled=False, rewind_enabled=False, appended=0,
+                               rewind_mode="setdown"):
+    """``(kept, privileged, binary)``: the Teacher's observation indices a Student observes, those it does
+    not (the privileged inputs, docs/adr/0005-recurrent-student-distilled-without-phase.md) and, per
+    privileged index, whether it is a bit.
+
+    ``object_name`` None is Training stage 1 (no Object); ``appended`` values come after everything
+    (stage 3's observed placement). The privileged inputs are computed by the environment, not sensed:
+    the shared Phase; with grasp recovery the lost bits and the per-Hand Phases, in the order
+    [Phase, lost left, lost right, Phase left, Phase right]; with the Step rewind, last, its bits (the
+    Set-down bit; in rewind_mode "reverse" the reversing and returning bits)."""
+    total = (2 * OBSERVATIONS_PER_LIMB + 1 if object_name is None
+             else object_observation_space(object_name, recovery_enabled, rewind_enabled, rewind_mode)) + appended
+    privileged, binary = [2 * OBSERVATIONS_PER_LIMB], [False]
+    if recovery_enabled:
+        # Per Limb: Grip point (3), lost bit, own Phase, after everything but the Set-down bit.
+        start = object_observation_space(object_name)
+        privileged += [start + limb * RECOVERY_OBSERVATIONS_PER_LIMB + 3 for limb in range(2)]
+        privileged += [start + limb * RECOVERY_OBSERVATIONS_PER_LIMB + 4 for limb in range(2)]
+        binary += [True, True, False, False]
+    if rewind_enabled:
+        end = object_observation_space(object_name, recovery_enabled, True, rewind_mode)
+        bits = rewind_observations(rewind_mode)
+        privileged += list(range(end - bits, end))
+        binary += [True] * bits
+    dropped = set(privileged)
+    return [i for i in range(total) if i not in dropped], privileged, binary
 
 
 def limb_prim(side):
@@ -192,6 +230,41 @@ class BimanualMotionImitationEnvCfg(DirectRLEnvCfg):
     hand_position_threshold_rad: float = 1.35
     grace_steps: int = 5
 
+    # --- Distillation (docs/adr/0005-recurrent-student-distilled-without-phase.md) -----------
+    # False: the observations are the single group "policy", as always. True: two more groups,
+    # "student" (the policy observations without the privileged inputs, student_observation_layout)
+    # and "privileged" (those inputs: the Phase, and with grasp recovery the lost bits and the per-Hand
+    # Phases); "policy" is unchanged, so the Teacher reads it as it was trained on.
+    student_observations: bool = False
+
+    # --- Task evaluation (scripts/evaluate.py --task) ----------------------------------------
+    # None: the episode ends as in training. Not None: no tracking termination (palm, hand joints,
+    # Object track, Hand loss, Recovery budget, Table), only a non-finite state; the episode times out
+    # after this many steps instead of at the Reference's end (the evaluation judges the Object).
+    task_episode_steps: int | None = None
+
+    def student_observation_layout(self):
+        """``(kept, privileged, binary)`` of this configuration (the module's student_observation_layout)."""
+        object_name = None
+        if self.stage >= 2:
+            object_name = getattr(self, "object", None)
+            if object_name is None:
+                from bimanual_training.reference import reference_object
+
+                object_name = reference_object(self.reference)
+        return student_observation_layout(object_name, bool(getattr(self, "recovery_enabled", False)),
+                                          bool(getattr(self, "rewind_enabled", False)),
+                                          3 if getattr(self, "observe_placement", False) else 0,
+                                          rewind_mode=getattr(self, "rewind_mode", "setdown"))
+
+    def student_observation_space(self) -> int:
+        """The size of the "student" observation group (228 for the basin with grasp recovery)."""
+        return len(self.student_observation_layout()[0])
+
+    def privileged_observation_space(self) -> int:
+        """The size of the "privileged" observation group (5 for the basin with grasp recovery)."""
+        return len(self.student_observation_layout()[1])
+
 
 @configclass
 class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
@@ -217,11 +290,12 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     (object_observation_space; the environment sets it from the Object). With
     basin_cube (the basin is the Object, the cube an extra free body) the cube's
     centre and 6D orientation in each Hand-base frame (18) come last: 241.
-    The bag (bag, bag_sealed) appends its 10 joints' angles and velocities (20)
+    The bag (bag, bag_sealed, bag_original) appends its 10 joints' angles and velocities (20)
     and per Limb its two short ends in the Hand-base frame (12): 255.
     Grasp recovery (recovery_enabled, basin only) appends, last, per Limb its own
     Grip point in its Hand-base frame, its lost bit and its own Phase (10): 233.
-    The Step rewind (rewind_enabled, basin_cube only) appends, last, the Set-down bit (1): 242.
+    The Step rewind (rewind_enabled, basin_cube only) appends, last, the Set-down bit (1): 242; in
+    rewind_mode "reverse" the reversing and returning bits (2): 243.
     """
 
     stage: int = 2
@@ -243,8 +317,8 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
         ),
     )
 
-    # The Object (bimanual_dg5fs/scene.py OBJECTS): "cube", "basin", "book", "basin_cube", "bag" or
-    # "bag_sealed". None takes the one the
+    # The Object (bimanual_dg5fs/scene.py OBJECTS): "cube", "basin", "book", "basin_cube", "bag",
+    # "bag_sealed" or "bag_original". None takes the one the
     # Reference was demonstrated with (reference.reference_object); the environment writes the
     # resolved name back here, so a run's config.json names it.
     object: str | None = None
@@ -290,7 +364,7 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     # lifted), random actions at 161 / 112, constraint rows at 174 (2026-10-14); 160
     # overflowed during the lift.
     basin_cube_nconmax: int = 256
-    # The bags' contact budget per world (replaces the solver's nconmax for "bag" and "bag_sealed";
+    # The bags' contact budget per world (replaces the solver's nconmax for "bag", "bag_sealed" and "bag_original";
     # njmax stays): measured below.
     bag_nconmax: int = 256
 
@@ -413,6 +487,23 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     rewind_exit_palm_m: float = 0.10
     # The exit's basin tolerance [m]; None: object_position_threshold_m (0.12 by default).
     rewind_exit_object_m: float | None = None
+    # Staged exit (False: the single exit above). Stage A, "basin down and released": the basin within
+    # rewind_exit_object_m and rewind_exit_tilt_rad of its first-frame pose, slower than
+    # rewind_rest_speed_m_s, its origin within rewind_exit_height_m of its first-frame height, and both
+    # Hands released: a Hand's hand-joint RMS error to the first frame under rewind_exit_hand_rad, or
+    # every fingertip of it farther than rewind_exit_release_m from its grip bar. Stage B, "Hands home":
+    # stage A's conditions still hold and both Hands' palm keypoints (RMS) within rewind_exit_palm_m;
+    # the exit (Phase 0) follows stage B, the Set-down bit stays 1 until then.
+    rewind_staged_exit: bool = False
+    rewind_exit_height_m: float = 0.02
+    rewind_exit_hand_rad: float = 0.4
+    rewind_exit_release_m: float = 0.12
+    # True: stage B from stage A's latch -- A reached at least once in this Set-down, the basin still
+    # placed (as in A: rewind_exit_object_m, rewind_exit_tilt_rad, rest speed, rewind_exit_height_m), both
+    # Hands' palm keypoints within rewind_exit_palm_m, and each Hand's mean fingertip distance to its grip
+    # bar over rewind_exit_bar_clear_m; A's release (hand joints or every fingertip) need not still hold.
+    rewind_exit_from_latch: bool = False
+    rewind_exit_bar_clear_m: float = 0.09
     # Set-down rewards. The nominal Gaussians (palm keypoints, the basin's position and orientation) aim
     # at the first frame, 20-40 cm away when the Set-down starts, where their nominal widths are ~0 and
     # flat. Not None, these widths replace the nominal ones during a Set-down only (palm_keypoint_std_m,
@@ -424,6 +515,35 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     # mean of the basin's position error and both Hands' palm keypoint (RMS) errors to the first frame.
     rewind_setdown_progress_weight: float = 0.0
     rewind_setdown_progress_scale_m: float = 0.5
+    # True: the progress distance d gets a fourth term, the Hands' mean hand-joint RMS error to the first
+    # frame, rewind_setdown_progress_hand_scale_rad of it counting as rewind_setdown_progress_scale_m.
+    rewind_setdown_progress_hand: bool = False
+    rewind_setdown_progress_hand_scale_rad: float = 1.0
+    # Not None: replaces hand_position_std_rad during a Set-down (the clenched Hands are ~0.7 rad RMS from
+    # the open first frame, where the nominal Gaussian is ~0 and flat).
+    rewind_setdown_hand_std_rad: float | None = None
+    # > 0: a Set-down release term, weight * the Hands' mean of clip(mean fingertip distance to the Hand's
+    # grip bar / rewind_exit_release_m, 0, 1): full once released.
+    rewind_setdown_release_weight: float = 0.0
+    # How the release term combines the Hands: "mean" (as above), or "min" (the Hand still on its bar
+    # sets it). Gated: paid only while the basin is within rewind_exit_object_m (None:
+    # object_position_threshold_m) of its first-frame position.
+    rewind_setdown_release_reduce: str = "mean"
+    rewind_setdown_release_gated: bool = False
+    # The exit's "still" (stage A's placed basin, and the exits that test the basin down): the basin slower
+    # than this [m/s].
+    rewind_exit_still_m_s: float = 0.05
+    # > 0: for this many frames after a Step-rewind exit (the Phase restarted at 0) the palm-keypoint and
+    # hand-joint terminations are suspended (their counters held at 0; the Object and cube terminations
+    # stay), and the Reference's hand-joint targets blend from the Hands' joints at the exit to the
+    # Reference's over the same frames (as the palm targets' approach weight does).
+    rewind_exit_grace_frames: int = 0
+    # One-time rewards: + rewind_exit_bonus on the step the exit fires (with the staged exit: stage B),
+    # - rewind_timeout_penalty on the step the Set-down times out (setdown_timeout).
+    rewind_exit_bonus: float = 0.0
+    rewind_timeout_penalty: float = 0.0
+    # One-time reward on the step stage A latches (staged exit; once per Set-down).
+    rewind_stage_a_bonus: float = 0.0
     # After the exit the Hands' and the cube's tracks are re-anchored to the cube (from the grasp to the
     # cube's lift-off in the Reference) and to the basin (from the cube's release). True: the cube's anchor
     # ramps in from none at frame 0 (where the exit left the Hands) to the grasp, and the two anchors
@@ -433,6 +553,76 @@ class BimanualObjectImitationEnvCfg(BimanualMotionImitationEnvCfg):
     # Evaluation (scripts/evaluate.py --cube-removal): not None, every episode's cube is teleported onto
     # the Table at this frame (training perturbations off with a fixed start frame).
     rewind_removal_frame: int | None = None
+    # Restart initialization (CONTEXT.md; docs/adr/0006, its last section; either rewind_mode): the episode
+    # starts as a Step rewind's exit leaves one -- Phase 0, the Limbs and the basin at the first frame, the
+    # cube teleported onto the Table as a removal teleports it (rewind_cube_offset_std_m, rewind_cube_box_m,
+    # clear of the basin and the Hand bases, uniform yaw, at rest), the Reference re-anchored to it as after
+    # an exit (the basin's anchor its first frame), the bits 0, rewind_exit_grace_frames applying as after an
+    # exit; as in a post-exit episode no further removal (a cube out ends it). How the training resets are
+    # shared (rsi_start_index None), in this order: (1) Reference state initialization draws the frame, 0
+    # with probability rsi_start_probability, else uniform in [0, last frame); (2) a Failure-state
+    # initialization replaces it with probability rewind_failure_start_probability, whatever (1) drew; (3) of
+    # the resets left at frame 0 (and not (2)), rewind_restart_start_fraction become Restart
+    # initializations. Of all training resets: Failure-state p_f, Restart (1 - p_f) * (p_rsi + (1 - p_rsi) /
+    # last frame) * p_r, ~(1 - p_f) * p_rsi * p_r (0.2 * 0.85 * 0.5 = 8.5% with p_r 0.5). 0: off.
+    rewind_restart_start_fraction: float = 0.0
+    # Evaluation (scripts/evaluate.py --restart-start): True, every episode (bar Failure-state
+    # initializations, off in evaluation) begins with a Restart initialization, at frame 0.
+    rewind_restart_start: bool = False
+    # The Restart initialization's exit state (docs/adr/0006, "Exit state"): a real Return-home exit leaves
+    # the Hands up to rewind_home_palm_m / rewind_home_hand_rad off the first frame, moving, with their
+    # targets where the Return home left them; a Restart initialization starts exactly at the first frame,
+    # at rest. > 0: a Restart initialization perturbs each arm joint (rewind_restart_arm_noise_rad) and each
+    # hand joint (rewind_restart_hand_noise_rad) of both Limbs by a Gaussian of that std, clipped to the
+    # joint limits, sets every joint velocity to a Gaussian of std rewind_restart_joint_velocity_std [rad/s]
+    # (0: at rest; any of the three > 0 also drops the Reference's frame-0 velocities, which have a
+    # 10.5 rad/s transient in a right-hand joint), and starts the drive targets, the previous targets, the
+    # hand actions and the exit's hand-joint blend (rewind_exit_grace_frames) at the perturbed joints, as a
+    # reset starts them at the Reference's. Arm noise 0.05 rad moves the palm keypoints (RMS, the larger
+    # of the two Hands) off the first frame by 6.6 cm on average (median 6.3, 95th percentile 11.2), at most
+    # 17.6 cm (200 Restart initializations, 16 envs); a real exit leaves them under rewind_home_palm_m.
+    # All three 0 (default): the Restart initialization as before, bit for bit.
+    rewind_restart_arm_noise_rad: float = 0.0
+    rewind_restart_hand_noise_rad: float = 0.0
+    rewind_restart_joint_velocity_std: float = 0.0
+    # How the Step rewind brings the Hands back (docs/adr/0006-step-rewind-reversed-phase.md): "setdown"
+    # (ADR 0004: the reward-guided Set-down above, one observed bit) or "reverse" (a Reversal then a
+    # Return home, below, two observed bits). In "reverse" the Set-down's own settings (rewind_setdown_*
+    # rewards and widths, the staged exit, rewind_exit_* except rewind_exit_grace_frames, the bonuses and
+    # the timeout penalty) are not used; the removal, the rest, the box, the GR1 guard and the
+    # re-anchoring after the exit are shared.
+    rewind_mode: str = "setdown"
+    # Reversal: once the removed cube is at rest the Phase runs backward by rewind_reverse_speed frames
+    # per step down to the stop frame; the targets are the Reference's own frames (velocities negated and
+    # scaled by the speed), the cube untracked, the nominal rewards and terminations. The stop frame (None:
+    # derived from the Reference) is the first frame of the approach to the basin's handles (the run of
+    # frames, holding the basin's lift-off, in which a Hand's Grip point is within
+    # rewind_reverse_grip_distance_m of its grip reference, recovery.py's measure; the earlier Hand's),
+    # less rewind_reverse_stop_margin_frames.
+    rewind_reverse_speed: int = 2
+    rewind_reverse_stop_frame: int | None = None
+    rewind_reverse_stop_margin_frames: int = 50
+    rewind_reverse_grip_distance_m: float = 0.08
+    # Return home: the Reference suspended, the palm keypoint and hand joint Gaussians aim at the first
+    # frame with these widths, plus weight * (1 - clip(d / rewind_home_progress_scale_m, 0, 1)), d the mean
+    # of both Hands' palm keypoint RMS errors to the first frame and the Hands' mean hand-joint RMS error
+    # times rewind_home_hand_scale_m_per_rad; no Object or cube term; the palm, hand-joint and Object
+    # terminations off (cube_lost stays). Exit (Phase 0, re-anchored as after a Set-down) with both Hands'
+    # palm keypoints within rewind_home_palm_m and both Hands' hand-joint RMS errors within
+    # rewind_home_hand_rad of the first frame; after rewind_home_steps steps without it the episode ends
+    # (home_timeout, no penalty).
+    rewind_home_palm_std_m: float = 0.20
+    rewind_home_hand_std_rad: float = 0.7
+    rewind_home_progress_weight: float = 1.0
+    rewind_home_progress_scale_m: float = 0.5
+    rewind_home_hand_scale_m_per_rad: float = 0.5
+    rewind_home_palm_m: float = 0.10
+    rewind_home_hand_rad: float = 0.4
+    rewind_home_steps: int = 150
+    # Not None: the Return home's exit also needs both Hands' palm speed under this [m/s] (the RMS over the
+    # palm keypoints of their displacement since the previous step, divided by the step). The budget stays
+    # rewind_home_steps (home_timeout). None (default): the exit as before, whatever the Hands' speed.
+    rewind_home_still_m_s: float | None = None
 
 
 @configclass

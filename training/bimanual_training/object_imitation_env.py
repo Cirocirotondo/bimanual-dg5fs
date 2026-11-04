@@ -52,7 +52,11 @@ environment (a Failure-state initialization or a mid-episode removal) and at res
 starts a Set-down (the Reference suspended at its first frame, the cube untracked), then the
 Phase returns to 0 with the Reference re-anchored to the cube and the basin (every Reference
 read goes through ``ref``); a cube out the policy caused ends the episode. The observations
-append, last of all, the Set-down bit. Off, none of it runs.
+append, last of all, the Set-down bit. With rewind_mode "reverse"
+(docs/adr/0006-step-rewind-reversed-phase.md) a Reversal (the Phase backward through the Reference,
+the nominal rewards and terminations) and a Return home (the Hands to the first frame, no Object
+term) replace the Set-down, and the observations append two bits (reversing, returning). Off, none
+of it runs.
 """
 from __future__ import annotations
 
@@ -137,7 +141,8 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         if cfg.rewind_enabled and cfg.object != "basin_cube":
             raise ValueError(f"the Step rewind is implemented for basin_cube only, not the {cfg.object}")
         if self.articulated or self.extra_object_names or cfg.recovery_enabled:
-            cfg.observation_space = object_observation_space(cfg.object, cfg.recovery_enabled, cfg.rewind_enabled)
+            cfg.observation_space = object_observation_space(cfg.object, cfg.recovery_enabled, cfg.rewind_enabled,
+                                                             cfg.rewind_mode)
         self.recovery = None
         self.rewind = None
         # Before the simulation (and its MuJoCo-Warp solver) is created from cfg.sim.
@@ -400,7 +405,7 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             # Last of all, so a checkpoint trained without grasp recovery expands with zeros.
             observation = torch.cat((observation, self.recovery.observations()), dim=1)
         if self.rewind is not None:
-            # Last of all too: the Set-down bit.
+            # Last of all too: the Set-down bit (rewind_mode "reverse": the reversing and returning bits).
             observation = torch.cat((observation, self.rewind.observations()), dim=1)
         return observation
 
@@ -460,13 +465,33 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             orientation_std = self.rewind.setdown_std(orientation_std, cfg.rewind_setdown_object_orientation_std_rad)
         position_reward = gaussian(tracked_error.square(), position_std)
         orientation_reward = gaussian(orientation_error.square(), orientation_std)
+        reverse = self.rewind is not None and self.rewind.reverse
+        if reverse:
+            # The Return home has no Object term (the Reference is suspended).
+            position_reward = torch.where(self.rewind.returning, 0.0, position_reward)
+            orientation_reward = torch.where(self.rewind.returning, 0.0, orientation_reward)
         reward = reward + cfg.object_position_weight * position_reward + orientation_weight * orientation_reward
-        if self.rewind is not None:
+        if reverse:
+            # The Return home's dense term (None when its weight is 0); the Set-down's terms are not used.
+            progress = self.rewind.home_progress()
+            if progress is not None:
+                reward = reward + cfg.rewind_home_progress_weight * progress
+                metrics["reward_rewind_home_progress"] = progress
+        elif self.rewind is not None:
             # The dense Set-down term (None when its weight is 0).
             progress = self.rewind.setdown_progress(position_error, palm_error)
             if progress is not None:
                 reward = reward + cfg.rewind_setdown_progress_weight * progress
                 metrics["reward_rewind_setdown_progress"] = progress
+            # The release term and the one-time exit bonus / timeout penalty (None when off).
+            release = self.rewind.setdown_release()
+            if release is not None:
+                reward = reward + cfg.rewind_setdown_release_weight * release
+                metrics["reward_rewind_setdown_release"] = release
+            event = self.rewind.event_reward()
+            if event is not None:
+                reward = reward + event
+                metrics["reward_rewind_event"] = event
         object_height = self.object_pose()[0][:, 2]
         metrics.update({
             "reward_object_position": position_reward,
@@ -523,6 +548,12 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             return start
         return self.recovery.choose_start(env_ids, start)
 
+    def _initial_joints(self, env_ids, q, dq):
+        if self.rewind is not None:
+            # A Restart initialization's perturbed joints (rewind_restart_*_noise_rad).
+            return self.rewind.initial_joints(env_ids, q, dq)
+        return q, dq
+
     def _advance_phase(self):
         if self.rewind is not None:
             self.rewind.advance()
@@ -537,11 +568,28 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
             return super()._limb_ref(key)
         return self.recovery.limb_ref(key)
 
+    def _following_index(self):
+        if self.rewind is not None and self.rewind.reverse:
+            # The feed-forward replay follows the Reversal backward and holds in the Return home.
+            return self.rewind.following()
+        return super()._following_index()
+
     def _palm_keypoint_std(self):
         nominal = super()._palm_keypoint_std()
+        if self.rewind is not None and self.rewind.reverse:
+            # The Return home's width (the first frame is 15-25 cm away when it begins).
+            return self.rewind.home_std(nominal, self.cfg.rewind_home_palm_std_m).unsqueeze(1)
         if self.rewind is None or self.cfg.rewind_setdown_palm_std_m is None:
             return nominal
         return self.rewind.setdown_std(nominal, self.cfg.rewind_setdown_palm_std_m).unsqueeze(1)
+
+    def _hand_position_std(self):
+        nominal = super()._hand_position_std()
+        if self.rewind is not None and self.rewind.reverse:
+            return self.rewind.home_std(nominal, self.cfg.rewind_home_hand_std_rad).unsqueeze(1)
+        if self.rewind is None or self.cfg.rewind_setdown_hand_std_rad is None:
+            return nominal
+        return self.rewind.setdown_std(nominal, self.cfg.rewind_setdown_hand_std_rad).unsqueeze(1)
 
     def _limb_violations(self, palm_error, hand_error):
         if self.rewind is not None:
@@ -594,8 +642,8 @@ class BimanualObjectImitationEnv(BimanualMotionImitationEnv):
         if self.extra_objects:
             violation = violation | (self._cube_position_error > self.cfg.cube_position_threshold_m)
             if self.rewind is not None:
-                # In a Set-down the Object and the cube terminations are replaced by its own (rewind.py);
-                # while the removed cube is awaited at rest the cube's is off.
+                # In a Set-down (a Return home) the Object and the cube terminations are replaced by its own
+                # (rewind.py); while the removed cube is awaited at rest (and in a Reversal) the cube's is off.
                 untracked = self.rewind.cube_untracked()
                 basin = self._object_position_error > self.cfg.object_position_threshold_m
                 violation = torch.where(untracked, basin & ~self.rewind.suspended(), violation)

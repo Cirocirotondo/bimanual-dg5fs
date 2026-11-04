@@ -122,6 +122,11 @@ class StandIn:
         self.object = self.reference.object_pose[frame].clone()
         self.cube = self.reference.cube_pose[frame].clone()
         self.palm = (self.reference.palm_position[frame].clone(), self.reference.palm_quat[frame].clone())
+        self.q = self.reference.q[frame].clone()
+        self.tips = self.reference.fingertips[frame].clone()
+
+    def fingertips(self):
+        return self.tips
 
     def ref(self, key, index, env_ids=None):
         if self.rewind is None:
@@ -502,3 +507,328 @@ def test_the_exit_basin_tolerance(settings, exits):
     env.object[0, 2] += 0.15                                                         # basin 15 cm up
     rewind.advance()
     assert bool(rewind.exited_now[0]) == exits
+
+
+# ---------------------------------------------------------------- staged exit, release, one-time rewards
+
+WAVE = {"rewind_staged_exit": True, "rewind_exit_palm_m": 0.15}
+
+
+def _held_tips(env, frame=2100):
+    """``(2, 5, 3)``: the fingertips as the Reference holds the grip bars at ``frame``, carried with the
+    basin onto its first-frame pose."""
+    from bimanual_training.rotations import normalize_canonical_quaternion, quat_rotate_inverse
+
+    reference = env.reference
+    q_then = normalize_canonical_quaternion(reference.object_pose[frame, 3:7]).expand(2, 5, 4)
+    q_home = normalize_canonical_quaternion(reference.object_pose[0, 3:7]).expand(2, 5, 4)
+    local = quat_rotate_inverse(q_then, reference.fingertips[frame] - reference.object_pose[frame, :3])
+    return quat_rotate(q_home, local) + reference.object_pose[0, :3]
+
+
+def _staged(**settings):
+    env, rewind = _in_setdown(**{**WAVE, **settings})
+    env.cube[0] = _on_table([[0.1, -0.2]])[0]
+    _home(env)                                              # basin down at rest, palms home
+    env.q[0] = env.reference.q[2100]                        # ... but the Hands clenched
+    env.tips[0] = _held_tips(env)                           # ... on the grip bars
+    return env, rewind
+
+
+def test_the_staged_exit_settings_default_off():
+    cfg = BimanualObjectImitationEnvCfg()
+    assert cfg.rewind_staged_exit is False and cfg.rewind_setdown_hand_std_rad is None
+    assert cfg.rewind_setdown_release_weight == 0.0 and cfg.rewind_setdown_progress_hand is False
+    assert cfg.rewind_exit_bonus == 0.0 and cfg.rewind_timeout_penalty == 0.0
+    env, rewind = _in_setdown()
+    assert rewind.setdown_release() is None and rewind.event_reward() is None
+    assert rewind.setdown_std(cfg.hand_position_std_rad, cfg.rewind_setdown_hand_std_rad) is cfg.hand_position_std_rad
+    # The single exit ignores the Hands' grip: clenched on the bars with the palms home, it exits.
+    env.cube[0] = _on_table([[0.1, -0.2]])[0]
+    _home(env)
+    env.q[0] = env.reference.q[2100]
+    env.tips[0] = _held_tips(env)
+    rewind.advance()
+    assert bool(rewind.exited_now[0]) and not rewind.stage_a.any()
+    log = {}
+    rewind.log_episodes(torch.tensor([True, True]), torch.tensor([False, False]), log)
+    assert not any("stage" in key for key in log)
+
+
+def test_the_held_bars_measure_near_and_the_first_frame_far():
+    env, rewind = _staged()
+    basin = env.reference.object_pose[0].expand(2, 7)
+    held = rewind.bar_distances(basin[:, :3], basin[:, 3:7])[0]
+    assert held.max() < 0.12 and held.mean() < 0.08          # the Reference's grip, ~4-8 cm from the bar
+    env.tips[0] = env.reference.fingertips[0]
+    home = rewind.bar_distances(basin[:, :3], basin[:, 3:7])[0].mean(dim=-1)
+    assert (home > 0.12).all()
+
+
+def test_clenched_hands_block_stage_a_and_the_exit():
+    env, rewind = _staged()
+    rewind.advance()
+    assert bool(rewind.setdown[0]) and not bool(rewind.stage_a[0]) and not bool(rewind.exited_now[0])
+    assert rewind.released()[0].tolist() == [False, False]
+
+
+def test_stage_a_then_stage_b():
+    env, rewind = _staged()
+    env.q[0] = env.reference.q[0]                           # Hands open (fingertips still by the bars) ...
+    env.palm[0][0, 0] += torch.tensor([0.0, 0.0, 0.20])     # ... the left one 20 cm above home
+    rewind.advance()
+    rewind.advance()
+    assert bool(rewind.stage_a[0]) and not bool(rewind.exited_now[0]) and bool(rewind.setdown[0])
+    assert rewind.observations()[0, 0] == 1.0               # the Set-down bit stays until stage B
+    assert int(rewind.stage_a_steps[0]) == 1 and not bool(rewind.stage_a[1])
+    env.palm[0][0, 0] = env.reference.palm_position[0, 0] + torch.tensor([0.0, 0.0, 0.12])   # within 0.15
+    rewind.advance()
+    assert bool(rewind.exited_now[0]) and int(env.reference_index[0]) == 0
+    log = {}
+    rewind.log_episodes(torch.tensor([True, True]), torch.tensor([False, False]), log)
+    assert log["Episode/rewind_stage_a_fraction"] == 0.5 and log["Episode/rewind_stage_b_fraction"] == 0.5
+    assert log["Episode/rewind_stage_a_steps"] == 1.0 and log["Episode/rewind_stage_b_steps"] == 3.0
+
+
+def test_fingertips_away_from_the_bars_release_a_clenched_hand():
+    env, rewind = _staged()
+    env.tips[0] = env.reference.fingertips[0] + torch.tensor([0.0, 0.0, 0.10])
+    assert rewind.released()[0].tolist() == [True, True]
+    rewind.advance()
+    assert bool(rewind.exited_now[0])
+
+
+def test_stage_a_needs_the_basin_on_the_table():
+    env, rewind = _staged()
+    env.q[0] = env.reference.q[0]
+    env.object[0, 2] += 0.05                                # within the 12 cm tolerance, 5 cm up
+    rewind.advance()
+    assert not bool(rewind.stage_a[0]) and not bool(rewind.exited_now[0])
+    env.object[0, 2] -= 0.04                                # 1 cm up
+    rewind.advance()
+    assert bool(rewind.exited_now[0])
+
+
+def test_the_release_term():
+    env, rewind = _staged(rewind_setdown_release_weight=0.5)
+    held = rewind.setdown_release()
+    assert 0.2 < float(held[0]) < 0.8 and float(held[1]) == 0.0            # env 1 not in a Set-down
+    env.tips[0] = env.reference.fingertips[0] + torch.tensor([0.0, 0.0, 0.10])
+    assert float(rewind.setdown_release()[0]) == pytest.approx(1.0)
+
+
+def test_the_setdown_hand_width_applies_in_a_setdown_only():
+    env, rewind = _in_setdown(rewind_setdown_hand_std_rad=0.7)
+    std = rewind.setdown_std(env.cfg.hand_position_std_rad, env.cfg.rewind_setdown_hand_std_rad)
+    assert std.tolist() == pytest.approx([0.7, env.cfg.hand_position_std_rad])
+    # Clenched Hands ~0.7 rad RMS from the first frame: ~0 nominally, informative in the Set-down.
+    reward = torch.exp(-torch.tensor(0.7 ** 2) / (2.0 * std.square()))
+    assert reward[1] < 0.01 and 0.5 < reward[0] < 0.7
+
+
+def test_the_object_env_hand_width_hook():
+    from bimanual_training.object_imitation_env import BimanualObjectImitationEnv
+
+    for settings, expected in (({}, None), ({"rewind_setdown_hand_std_rad": 0.7}, [0.7, 0.223607])):
+        env, rewind = _in_setdown(**settings)
+        fake = object.__new__(BimanualObjectImitationEnv)
+        fake.__dict__.update(cfg=env.cfg, rewind=rewind)
+        std = fake._hand_position_std()
+        if expected is None:
+            assert std is env.cfg.hand_position_std_rad
+        else:
+            assert std.shape == (2, 1) and std.squeeze(1).tolist() == pytest.approx(expected)
+
+
+def test_the_progress_hand_term():
+    basin, palms = torch.tensor([0.30, 0.30]), torch.tensor([[0.15, 0.15], [0.15, 0.15]])
+    env, rewind = _in_setdown(rewind_setdown_progress_weight=1.0)
+    env.q[0, :, 6:] = env.reference.q[0, :, 6:] + 0.6
+    assert float(rewind.setdown_progress(basin, palms)[0]) == pytest.approx(1.0 - 0.20 / 0.5)
+    env, rewind = _in_setdown(rewind_setdown_progress_weight=1.0, rewind_setdown_progress_hand=True)
+    env.q[0, :, 6:] = env.reference.q[0, :, 6:] + 0.6        # 0.6 rad RMS: 0.3 m with the 1 rad scale
+    expected = 1.0 - ((0.30 + 0.15 + 0.15 + 0.30) / 4) / 0.5
+    assert float(rewind.setdown_progress(basin, palms)[0]) == pytest.approx(expected, abs=1e-5)
+
+
+def test_the_exit_bonus_once():
+    env, rewind = _staged(rewind_exit_bonus=100.0, rewind_timeout_penalty=50.0)
+    env.q[0] = env.reference.q[0]
+    events = []
+    for _ in range(3):
+        rewind.advance()
+        events.append(rewind.event_reward().tolist())
+    assert events == [[100.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+
+
+def test_the_timeout_penalty_once():
+    env, rewind = _staged(rewind_setdown_steps=3, rewind_exit_bonus=100.0, rewind_timeout_penalty=50.0)
+    events = []
+    for _ in range(3):
+        rewind.advance()
+        events.append(rewind.event_reward().tolist())
+    assert events == [[0.0, 0.0], [0.0, 0.0], [-50.0, 0.0]] and bool(rewind.termination()[0])
+
+
+# ---------------------------------------------------------------- stage B from A's latch, stage-A bonus
+
+
+def test_the_latch_settings_default_off():
+    cfg = BimanualObjectImitationEnvCfg()
+    assert cfg.rewind_exit_from_latch is False and cfg.rewind_exit_bar_clear_m == 0.09
+    assert cfg.rewind_stage_a_bonus == 0.0
+    env, rewind = _staged()
+    assert rewind.event_reward() is None
+
+
+def _latched(**settings):
+    """Stage A latched in env 0 (Hands open, the left one 20 cm above home), then the Hands clenched
+    again with their palms home: fingertips of the held shape, 10 cm above the bars' grip (each Hand's mean
+    distance to its bar ~9.5 cm, its nearest fingertip ~6 cm: not released for stage A)."""
+    env, rewind = _staged(**settings)
+    env.q[0] = env.reference.q[0]
+    env.palm[0][0, 0] += torch.tensor([0.0, 0.0, 0.20])
+    rewind.advance()
+    assert bool(rewind.stage_a[0]) and not bool(rewind.exited_now[0])
+    env.palm[0][0, 0] = env.reference.palm_position[0, 0]
+    env.q[0] = env.reference.q[2100]
+    env.tips[0] = _held_tips(env) + torch.tensor([0.0, 0.0, 0.10])
+    assert rewind.released()[0].tolist() == [False, False]
+    assert (rewind.bar_distances()[0].mean(dim=-1) > 0.09).all()
+    return env, rewind
+
+
+@pytest.mark.parametrize("settings, exits", [({}, False), ({"rewind_exit_from_latch": True}, True)])
+def test_stage_b_from_the_latch_with_clenched_hands_off_the_bars(settings, exits):
+    env, rewind = _latched(**settings)
+    rewind.advance()
+    assert bool(rewind.exited_now[0]) == exits
+    if exits:
+        log = {}
+        rewind.log_episodes(torch.tensor([True, True]), torch.tensor([False, False]), log)
+        assert log["Episode/rewind_stage_b_fraction"] == 0.5
+
+
+def test_stage_b_from_the_latch_needs_each_hand_off_its_bar():
+    env, rewind = _latched(rewind_exit_from_latch=True)
+    env.tips[0, 1] = _held_tips(env)[1]                     # the right Hand back on its bar (~5.5 cm mean)
+    rewind.advance()
+    assert not bool(rewind.exited_now[0]) and bool(rewind.setdown[0])
+    env.tips[0, 1] = _held_tips(env)[1] + torch.tensor([0.0, 0.0, 0.10])
+    rewind.advance()
+    assert bool(rewind.exited_now[0])
+
+
+def test_stage_b_from_the_latch_needs_the_latch_the_basin_placed_and_the_hands_home():
+    # No latch: Hands off the bars but clenched (never released), palms home: no exit.
+    env, rewind = _staged(rewind_exit_from_latch=True)
+    env.tips[0] = _held_tips(env) + torch.tensor([0.0, 0.0, 0.10])
+    rewind.advance()
+    assert not bool(rewind.stage_a[0]) and not bool(rewind.exited_now[0])
+    # Latched, then the basin lifted 5 cm, or a palm 20 cm off: no exit.
+    env, rewind = _latched(rewind_exit_from_latch=True)
+    env.object[0, 2] += 0.05
+    rewind.advance()
+    assert not bool(rewind.exited_now[0])
+    env.object[0, 2] -= 0.05
+    env.palm[0][0, 1] += torch.tensor([0.20, 0.0, 0.0])
+    rewind.advance()
+    assert not bool(rewind.exited_now[0])
+    env.palm[0][0, 1] = env.reference.palm_position[0, 1]
+    rewind.advance()
+    assert bool(rewind.exited_now[0])
+
+
+def test_the_stage_a_bonus_once():
+    env, rewind = _staged(rewind_stage_a_bonus=25.0)
+    env.q[0] = env.reference.q[0]
+    env.palm[0][0, 0] += torch.tensor([0.0, 0.0, 0.20])     # A, not B
+    events = []
+    for _ in range(3):
+        rewind.advance()
+        events.append(rewind.event_reward().tolist())
+    assert events == [[25.0, 0.0], [0.0, 0.0], [0.0, 0.0]] and bool(rewind.stage_a[0])
+    # With the exit bonus: A and B on the same step pay both.
+    env, rewind = _staged(rewind_stage_a_bonus=25.0, rewind_exit_bonus=100.0)
+    env.q[0] = env.reference.q[0]
+    rewind.advance()
+    assert rewind.event_reward().tolist() == [125.0, 0.0]
+
+
+# ---------------------------------------------------------------- RW5: exit grace, release reduce and gate, still
+
+
+def test_the_rw5_settings_default_to_rw4():
+    cfg = BimanualObjectImitationEnvCfg()
+    assert cfg.rewind_exit_grace_frames == 0 and cfg.rewind_setdown_release_reduce == "mean"
+    assert cfg.rewind_setdown_release_gated is False and cfg.rewind_exit_still_m_s == cfg.rewind_rest_speed_m_s == 0.05
+
+
+def test_the_exit_grace_suspends_the_limb_terminations_only_after_an_exit():
+    violation = torch.tensor([True, True])
+    # Without a grace the rewound env's palm and hand terminations apply from the exit on.
+    env, rewind = _rewound()
+    assert int(env.reference_index[0]) == 0
+    palm, hand = rewind.limb_violations(violation, violation)
+    assert palm.tolist() == [True, True] and hand.tolist() == [True, True]
+    # With a 25-frame grace: suspended in env 0 (rewound) for frames 0..24, not in env 1 (nominal).
+    env, rewind = _rewound(rewind_exit_grace_frames=25)
+    assert env.palm_violation_steps[0] == 0 and env.hand_violation_steps[0] == 0      # reset at the exit
+    for frame, suspended in ((0, True), (24, True), (25, False), (300, False)):
+        env.reference_index[0] = frame
+        palm, hand = rewind.limb_violations(violation, violation)
+        assert palm.tolist() == [not suspended, True] and hand.tolist() == [not suspended, True]
+    # Not before an exit: an env at an early frame that was never rewound keeps its terminations.
+    env, rewind = _make(start=0, rewind_exit_grace_frames=25)
+    palm, hand = rewind.limb_violations(violation, violation)
+    assert palm.tolist() == [True, True] and hand.tolist() == [True, True]
+    # The Object and cube terminations are not the rewind's: termination() is the cube lost or the timeout only.
+    env, rewind = _rewound(rewind_exit_grace_frames=25)
+    assert rewind.termination().tolist() == [False, False]
+
+
+def test_the_exit_grace_blends_the_hand_targets_from_the_exit():
+    from bimanual_training import limbs
+
+    na = limbs.NUM_ARM
+    reference = Reference.load("basin_cube_1_lift")
+    exit_hand = reference.q[2100, :, na:]                    # the Hands as the Set-down left them
+    env, rewind = _rewound(rewind_exit_grace_frames=25)
+    torch.testing.assert_close(rewind.exit_hand_q[0], exit_hand)
+    for frame, weight in ((0, 0.0), (10, 0.4), (25, 1.0), (100, 1.0)):
+        q = env.ref("q", torch.tensor([frame, 2101]))
+        torch.testing.assert_close(q[0, :, na:], torch.lerp(exit_hand, reference.q[frame, :, na:], weight))
+        torch.testing.assert_close(q[0, :, :na], reference.q[frame, :, :na])               # the arms as read
+        torch.testing.assert_close(q[1], reference.q[2101])                                # env 1 nominal
+    # Without a grace the targets are the Reference's.
+    env, rewind = _rewound()
+    torch.testing.assert_close(env.ref("q", torch.tensor([0, 2101]))[0], reference.q[0])
+
+
+def test_the_release_term_reduce_and_gate():
+    away = torch.tensor([0.0, 0.0, 0.10])
+    for reduce in ("mean", "min"):
+        env, rewind = _staged(rewind_setdown_release_weight=0.5, rewind_setdown_release_reduce=reduce)
+        env.tips[0, 0] = env.reference.fingertips[0, 0] + away                # the left Hand off its bar
+        per_hand = (rewind.bar_distances()[0].mean(dim=-1) / env.cfg.rewind_exit_release_m).clamp(0.0, 1.0)
+        assert float(per_hand[0]) == pytest.approx(1.0) and float(per_hand[1]) < 0.8
+        expected = per_hand.mean() if reduce == "mean" else per_hand[1]
+        assert float(rewind.setdown_release()[0]) == pytest.approx(float(expected))
+    # Gated: paid only with the basin within rewind_exit_object_m of its first frame.
+    for gated, shift, paid in ((False, 0.20, True), (True, 0.20, False), (True, 0.10, True)):
+        env, rewind = _staged(rewind_setdown_release_weight=0.5, rewind_setdown_release_gated=gated,
+                              rewind_exit_object_m=0.15)
+        env.object[0, 0] += shift
+        env.tips[0] = env.reference.fingertips[0] + away                       # tips moved with nothing: far
+        assert (float(rewind.setdown_release()[0]) > 0.0) == paid
+        assert float(rewind.setdown_release()[1]) == 0.0                       # env 1 not in a Set-down
+
+
+@pytest.mark.parametrize("settings, latches", [({}, False), ({"rewind_exit_still_m_s": 0.10}, True)])
+def test_stage_a_uses_the_exit_still_threshold(settings, latches):
+    env, rewind = _staged(**settings)
+    env.q[0] = env.reference.q[0]                           # Hands open
+    env.palm[0][0, 0] += torch.tensor([0.0, 0.0, 0.20])     # A, not B
+    env.basin_velocity[0] = torch.tensor([0.07, 0.0, 0.0])
+    rewind.advance()
+    assert bool(rewind.stage_a[0]) == latches

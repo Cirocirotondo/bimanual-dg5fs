@@ -11,6 +11,11 @@ shows each Hand's Phase, which Hand is lost and the Recovery, and draws the two 
 frame stands still). With the Step rewind the left panel shows "SET-DOWN (t s)" during a Set-down
 and "REWOUND" after it, draws the Set-down's targets (the first frame's Hand bases and basin centre,
 yellow) and where the removed cube came to rest (blue); the right panel then shows the first frame.
+With rewind_mode "reverse" it shows "REVERSING (frame N ↓)" during the Reversal (the right panel shows
+the reversed frame the policy follows), "RETURN HOME (t s)" during the Return home (the right panel the
+first frame, its Hand bases drawn yellow) and "REWOUND" after it. An episode begun with a Restart
+initialization shows "RESTART START" throughout instead of "REWOUND" (its summary the cube's offset and
+whether it was grasped, put in the basin and the basin lifted).
 """
 import os
 
@@ -101,7 +106,7 @@ def _font(path, size):
 
 
 class SceneRenderer:
-    def __init__(self, object_name="cube"):
+    def __init__(self, object_name="cube", width=WIDTH, height=HEIGHT):
         self.model = scene.build_model(object_name)
         self.data = mujoco.MjData(self.model)
         scene.reset_to_home(self.model, self.data)
@@ -113,7 +118,7 @@ class SceneRenderer:
         # The extra free bodies (scene.EXTRA_OBJECTS), each on its "<name>_free" joint.
         self.extras = {name: self.model.joint(f"{name}_free").qposadr[0]
                        for name in scene.EXTRA_OBJECTS.get(object_name, ())}
-        self.renderer = mujoco.Renderer(self.model, HEIGHT, WIDTH)
+        self.renderer = mujoco.Renderer(self.model, height, width)
         self.camera = mujoco.MjvCamera()
         self.camera.lookat[:] = (0.0, -0.28, 0.30)
         self.camera.distance = 1.9
@@ -193,10 +198,23 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
     if "object_joint_error_mean_rad" in result:
         summary += (f", {'joints' if reference.object_joints > 1 else 'hinge'} "
                     f"{np.degrees(result['object_joint_error_mean_rad']):.0f} deg")
-    if result.get("rewind", {}).get("setdown_entered"):
+    if result.get("rewind", {}).get("mode") == "reverse":
+        rewind = result["rewind"]
+        if rewind.get("reversal_start_frame") is not None:
+            summary += f", Reversal {rewind['reversal_time_s']:.1f} s ({rewind['reversed_frames']} frames back)"
+            if rewind["reversal_done"]:
+                summary += (f", home {rewind['home_time_s']:.1f} s, "
+                            + ("rewound" if rewind["exit_reached"] else "exit not reached"))
+    elif result.get("rewind", {}).get("setdown_entered"):
         rewind = result["rewind"]
         summary += (f", Set-down {rewind['setdown_time_s']:.1f} s, "
                     + ("rewound" if rewind["exit_reached"] else "exit not reached"))
+    if result.get("restart"):
+        restart = result["restart"]
+        reached = [label for key, label in (("grasped", "grasped"), ("in_basin", "in the basin"),
+                                            ("basin_lifted", "basin lifted")) if restart[key]]
+        offset = ", ".join(f"{v:+.0f}" for v in restart["cube_offset_cm"])
+        summary += f", restart start (cube {offset} cm): {', '.join(reached) or 'not grasped'}"
     if result.get("recovery", {}).get("lost_hand"):
         recovery = result["recovery"]
         summary += (f", {recovery['lost_hand']} lost, " + (f"resumed at {recovery['resumed_at_frame']}"
@@ -242,7 +260,16 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
             if trace.get("setdown") is not None and len(trace["setdown"]):
                 # Step rewind: the Set-down (its targets are the Reference's first frame) and the rewind.
                 markers = list(markers)
-                if trace["setdown"][k]:
+                reversing = trace.get("reversing")
+                returning = trace.get("returning")
+                if reversing is not None and k < len(reversing) and reversing[k]:
+                    left_lines.append(f"REVERSING (frame {index} \u2193)")
+                    right_lines.append(f"reversed: frame {index}")
+                elif returning is not None and k < len(returning) and returning[k]:
+                    left_lines.append(f"RETURN HOME ({trace['home_steps'][k] * step_dt:.2f} s)")
+                    right_lines.append("Return-home targets: first frame")
+                    markers += [(point, TARGET_RGBA) for point in trace["setdown_palm_targets"]]
+                elif trace["setdown"][k]:
                     left_lines.append(f"SET-DOWN ({trace['setdown_steps'][k] * step_dt:.2f} s)")
                     right_lines.append("Set-down targets: first frame")
                     markers += [(point, TARGET_RGBA) for point in trace["setdown_palm_targets"]]
@@ -250,7 +277,7 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
                     markers.append((np.asarray(trace["setdown_reference_object"][:3]) + [0.0, 0.0, scene.BASIN_HEIGHT],
                                     TARGET_RGBA))
                 elif trace["rewound"][k]:
-                    left_lines.append("REWOUND")
+                    left_lines.append("RESTART START" if trace.get("restart_start") else "REWOUND")
                 if trace["cube_rest"][k] is not None:
                     # On top of the cube where it came to rest.
                     markers.append((np.asarray(trace["cube_rest"][k]) + [0.0, 0.0, scene.OBJECT_SIZE / 2.0 + 0.02],
@@ -278,4 +305,22 @@ def write_rollout_video(path, trace, reference, label, result, object_name="cube
                             else (120, 230, 140) if result["success"] else (255, 255, 255))
             for _ in range(int(HOLD_S * FPS)):
                 writer.append_data(final)
+    renderer.close()
+
+
+def write_policy_video(path, trace, object_name="cube", width=1920, height=1080):
+    """The simulated rollout alone (``trace`` as in write_rollout_video): no captions, markers,
+    Reference or final banner, at up to the Scene's offscreen size (1920x1080)."""
+    import imageio
+
+    renderer = SceneRenderer(object_name, width, height)
+    joints = trace.get("object_joint_q")
+    objects = trace.get("object_pose")
+    extras = {name: trace.get(f"{name}_pose") for name in scene.EXTRA_OBJECTS.get(object_name, ())}
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with imageio.get_writer(path, fps=FPS, codec="libx264", quality=8, macro_block_size=4) as writer:
+        for k, q in enumerate(trace["q"]):
+            writer.append_data(renderer.render(q, None if objects is None else objects[k],
+                                               None if joints is None or not len(joints[k]) else joints[k],
+                                               {name: track[k] for name, track in extras.items() if track is not None}))
     renderer.close()

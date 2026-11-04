@@ -34,7 +34,24 @@ each frame, --repeats rollouts that start --release-lead frames before it and te
 the Table there (scripts/evaluate.py --cube-removal), with a short table of what followed in
 <run dir>/eval/<checkpoint stem>/cube_removal.md (and .json, and a video per frame unless
 --no-video); --cube-removal-only skips the --starts rollouts. It forces rewind_enabled on, so a
-checkpoint expanded with scripts/expand_checkpoint.py --rewind can be swept zero-shot.
+checkpoint expanded with scripts/expand_checkpoint.py --rewind can be swept zero-shot. A run trained
+with rewind_mode "reverse" (or --set rewind_mode=reverse) gets the Reversal's and the Return home's
+columns instead of the Set-down's.
+
+Restart initialization (basin_cube; scripts/evaluate.py --restart-start): --restart-start adds --repeats
+rollouts each begun with a Restart initialization (frame 0, the cube displaced on the Table, the Reference
+re-anchored to it as after an exit), with a table of each one (the cube's offset and yaw, grasped, put in
+the basin, basin lifted, finished, the termination's reason and frame) in
+<run dir>/eval/<checkpoint stem>/restart_start.md (and .json, and restart_start.mp4 of the first unless
+--no-video; restart_<TAG>/ with --tag); --restart-start-only skips the --starts rollouts. It forces
+rewind_enabled on.
+
+Task evaluation (the basin; scripts/evaluate.py --task, bimanual_training/task_evaluation.py): --task
+replaces the tracking rollouts by --repeats Task evaluation rollouts per start frame (default 0) and,
+with --task-release HAND [HAND ...] (left, right, random), --repeats more per Hand with a Forced
+release triggered by the basin's state (or at --release-wall-step); the table goes to
+<run dir>/eval/<checkpoint stem>/task.md (and task.json; task_<TAG> with --tag), a video per row
+unless --no-video. A distilled Student's run is evaluated with its Student observations.
 """
 import os
 
@@ -49,7 +66,7 @@ from pathlib import Path  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evaluate import load_policy, recovery_line, rewind_line, rollout  # noqa: E402
+from evaluate import load_policy, recovery_line, restart_line, rewind_line, rollout, task_line, task_rollout  # noqa: E402
 
 from bimanual_training.launch import add_env_arguments, make_env, parse_settings  # noqa: E402
 
@@ -128,8 +145,15 @@ def run_rewind(run_dir):
     if not env.get("rewind_enabled"):
         return {}
     settings = {key: value for key, value in env.items() if key.startswith("rewind_")}
-    settings.update(rewind_any_removal=True, rewind_removal_frame=None)
+    settings.update(rewind_any_removal=True, rewind_removal_frame=None, rewind_restart_start=False)
     return settings
+
+
+def run_student(run_dir):
+    """``{"student_observations": True}`` for a distilled Student's run (train.py --distill-teacher), else {}."""
+    config = run_dir / "config.json"
+    env = json.loads(config.read_text())["env"] if config.is_file() else {}
+    return {"student_observations": True} if env.get("student_observations") else {}
 
 
 def run_object(run_dir):
@@ -359,6 +383,19 @@ def evaluate_cube_removals(env, policy, run_dir, checkpoint, out, args, repeats)
         start = max(0, int(frame) - args.release_lead)
         runs = [rollout(env, policy, start) for _ in range(repeats)]
         outcomes = [result["rewind"] for result, _ in runs]
+        if outcomes and outcomes[0].get("mode") == "reverse":
+            rows.append(reverse_row(frame, start, repeats, outcomes, runs))
+            print(f"-- cube removal at {frame} (from {start}): " + rewind_line(outcomes[0])
+                  + f" [{rows[-1]['reversals']}/{repeats} Reversals, {rows[-1]['stops']} stops, {rows[-1]['exits']} "
+                  f"exits, {rows[-1]['finished']} finished]", flush=True)
+            if not args.no_video:
+                from bimanual_training.video import drawn_object, write_rollout_video
+
+                result, trace = runs[0]
+                write_rollout_video(str(out / f"cube_removal_{frame}.mp4"), trace, env.reference,
+                                    f"{short_name(run_dir.name)} / {checkpoint.stem}, cube removed @ {frame}",
+                                    result, object_name=drawn_object(env.cfg))
+            continue
         times = [o["setdown_time_s"] for o in outcomes if o["setdown_entered"]]
         row = {
             "frame": int(frame), "start": start, "repeats": repeats,
@@ -384,6 +421,11 @@ def evaluate_cube_removals(env, policy, run_dir, checkpoint, out, args, repeats)
                                 result, object_name=drawn_object(env.cfg))
     env.cfg.rewind_removal_frame = None
     (out / "cube_removal.json").write_text(json.dumps(rows, indent=2))
+    if rows and rows[0].get("mode") == "reverse":
+        lines = reverse_table(run_dir, checkpoint, rows, args, repeats)
+        (out / "cube_removal.md").write_text("\n".join(lines) + "\n")
+        print("\n".join(lines), flush=True)
+        return rows
     lines = [f"# {run_dir.name} / {checkpoint.name}: cube removals (Step rewind)", "",
              *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
              f"Each row: {repeats} deterministic rollouts from {args.release_lead} frames before the removal (the cube",
@@ -401,6 +443,113 @@ def evaluate_cube_removals(env, policy, run_dir, checkpoint, out, args, repeats)
     (out / "cube_removal.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines), flush=True)
     return rows
+
+
+def reverse_row(frame, start, repeats, outcomes, runs):
+    """A cube_removal row for rewind_mode "reverse" (rollout()'s ``result["rewind"]`` per repeat)."""
+    reversed_ = [o for o in outcomes if o["reversal_start_frame"] is not None]
+    return {
+        "mode": "reverse", "frame": int(frame), "start": start, "repeats": repeats,
+        "removals": sum(o["removal_frame"] is not None for o in outcomes),
+        "cube_rest_cm": [[round(100 * v, 1) for v in o["cube_rest_position_m"]] for o in outcomes
+                         if o["cube_rest_position_m"] is not None],
+        "reversals": len(reversed_),
+        "reversal_frames": [[o["reversal_start_frame"], o["reversal_stop_frame"]] for o in reversed_],
+        "reversal_time_s": [round(o["reversal_time_s"], 2) for o in reversed_],
+        "reversed_frames": [o["reversed_frames"] for o in reversed_],
+        "stops": sum(o["reversal_done"] for o in outcomes),
+        "home_time_s": [round(o["home_time_s"], 2) for o in outcomes if o["reversal_done"]],
+        "exits": sum(o["exit_reached"] for o in outcomes),
+        # The state each exit left (the larger Hand's): palm keypoint error [cm], palm speed [m/s].
+        "exit_state": [[o.get("exit_palm_cm"), o.get("exit_speed_m_s")] for o in outcomes if o["exit_reached"]],
+        "finished": sum(o["finished"] for o in outcomes),
+        "ended_by": [o["termination_reason"] for o in outcomes if o.get("termination_reason")],
+        "rollouts": [result for result, _ in runs],
+    }
+
+
+def reverse_table(run_dir, checkpoint, rows, args, repeats):
+    """cube_removal.md's lines for rewind_mode "reverse"."""
+    lines = [f"# {run_dir.name} / {checkpoint.name}: cube removals (Step rewind, Reversal and Return home)", "",
+             *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
+             f"Each row: {repeats} deterministic rollouts from {args.release_lead} frames before the removal (the cube",
+             "teleported onto the Table), any cube out allowed to rewind. Counts over the rollouts; cube at rest:",
+             "where the Reversal started (x, y, z); Reversal: its start and stop frames, its duration and how many",
+             "frames back it was followed; stops: the stop frame reached (the Return home began); home: the Return",
+             "home's duration; exit: both Hands home (the Phase returns to 0); exit state: per exit, the larger",
+             "Hand's palm keypoint error to the first frame [cm] / palm speed [m/s]; finished: the Reference's end",
+             "reached after it.", "",
+             "| removal frame | start | removals | cube at rest [cm] | Reversals | from -> stop | Reversal [s] "
+             "| frames back | stops | home [s] | exits | exit state [cm / m/s] | finished | early terminations |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        rest = "; ".join(", ".join(str(v) for v in p) for p in r["cube_rest_cm"]) or "-"
+        frames = "; ".join(f"{a} -> {b}" for a, b in r["reversal_frames"]) or "-"
+        lines.append(f"| {r['frame']} | {r['start']} | {r['removals']}/{r['repeats']} | {rest} | {r['reversals']} | "
+                     f"{frames} | {', '.join(str(t) for t in r['reversal_time_s']) or '-'} | "
+                     f"{', '.join(str(f) for f in r['reversed_frames']) or '-'} | {r['stops']} | "
+                     f"{', '.join(str(t) for t in r['home_time_s']) or '-'} | {r['exits']} | "
+                     f"{'; '.join(f'{p} / {v}' for p, v in r['exit_state']) or '-'} | {r['finished']} | "
+                     f"{'; '.join(r['ended_by']) or '-'} |")
+    return lines
+
+
+def evaluate_restart_starts(env, policy, run_dir, checkpoint, out, args, repeats):
+    """Restart initialization: --repeats rollouts each begun with one (frame 0, the cube displaced);
+    restart_start.json / .md and a video of the first."""
+    env.cfg.rewind_restart_start = True
+    try:
+        runs = [rollout(env, policy, 0) for _ in range(repeats)]
+    finally:
+        env.cfg.rewind_restart_start = False
+    rows = []
+    for k, (result, _) in enumerate(runs):
+        rows.append({"rollout": k + 1, **result["restart"], "frames_to_track": result["frames_to_track"],
+                     "palm_mean_cm": round(100 * result["palm_mean_m"], 2), "cube_mean_cm": round(100 * result["cube_mean_m"], 1)})
+        print(f"-- restart start {k + 1}/{repeats}: " + restart_line(result["restart"]), flush=True)
+    video = None
+    if not args.no_video and runs:
+        from bimanual_training.video import drawn_object, write_rollout_video
+
+        video = "restart_start.mp4"
+        result, trace = runs[0]
+        write_rollout_video(str(out / video), trace, env.reference,
+                            f"{short_name(run_dir.name)} / {checkpoint.stem}, restart start", result,
+                            object_name=drawn_object(env.cfg))
+    summary = {"checkpoint": str(checkpoint), "repeats": repeats, "video": video,
+               **{key: sum(r[key] for r in rows) for key in ("grasped", "in_basin", "basin_lifted", "finished")},
+               "rows": rows, "rollouts": [result for result, _ in runs]}
+    (out / "restart_start.json").write_text(json.dumps(summary, indent=2))
+    lines = [f"# {run_dir.name} / {checkpoint.name}: Restart initializations (Step rewind)", "",
+             *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
+             f"Each row: one of {repeats} deterministic rollouts begun with a Restart initialization: Phase 0, the cube",
+             "teleported onto the Table as a removal teleports it, the Reference re-anchored to it as after an exit.",
+             "Cube offset: from the Reference's cube start (x, y); yaw: as drawn (folded onto the Reference's in",
+             "brackets). Grasped: the cube lifted 5 cm off the Table; in the basin: its centre inside the basin, below",
+             "the rim, at some step; basin lifted: the basin 5 cm up with the cube in it at its highest; finished: the",
+             "Reference's end reached; frames: tracked of the Reference's. Start palm / hand: the Limbs' start state",
+             "(after any rewind_restart_*_noise perturbation), the larger Hand's palm keypoint RMS error [cm] and",
+             "hand-joint RMS error [rad] to the first frame.", "",
+             f"Totals: grasped {summary['grasped']}/{repeats}, in the basin {summary['in_basin']}/{repeats}, basin lifted "
+             f"{summary['basin_lifted']}/{repeats}, finished {summary['finished']}/{repeats}"
+             + (f"; video [{video}]({video}) (rollout 1)." if video else "."), "",
+             "| rollout | cube offset [cm] | yaw [deg] | grasped | in the basin | basin lifted | finished | frames "
+             "| palm mean [cm] | cube mean [cm] | ended by (frame) | start palm [cm] | start hand [rad] |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+
+    def mark(value):
+        return "yes" if value else "no"
+
+    for r in rows:
+        x, y = r["cube_offset_cm"]
+        ended = "-" if r["finished"] else f"{r['termination_reason']} ({r['terminated_at']})"
+        lines.append(f"| {r['rollout']} | {x:+.1f}, {y:+.1f} | {r['cube_yaw_deg']:+.0f} ({r['cube_yaw_folded_deg']:+.0f}) | "
+                     f"{mark(r['grasped'])} | {mark(r['in_basin'])} | {mark(r['basin_lifted'])} | {mark(r['finished'])} | "
+                     f"{r['frames_tracked']}/{r['frames_to_track']} | {r['palm_mean_cm']:.2f} | {r['cube_mean_cm']:.1f} | "
+                     f"{ended} | {r['start_palm_cm']:.1f} | {r['start_hand_rad']:.2f} |")
+    (out / "restart_start.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    return summary
 
 
 def evaluate_placements(env, policy, run_dir, checkpoint, out, args, repeats):
@@ -426,11 +575,115 @@ def evaluate_placements(env, policy, run_dir, checkpoint, out, args, repeats):
     return per_placement
 
 
+def task_row(label, start, release, results):
+    """Counts and medians over Task evaluation rollouts (task_rollout's results)."""
+    def median(values, scale=1.0):
+        values = [v * scale for v in values if v is not None]
+        return float(np.median(values)) if values else None
+
+    return {
+        "label": label, "start": start, "release": release, "repeats": len(results),
+        "successes": sum(r["success"] for r in results),
+        "recoveries": sum(r.get("recovery_success", False) for r in results) if release else None,
+        "releases": sum(r["release"]["release_step"] is not None for r in results) if release else None,
+        "terminations": [r["termination_reason"] for r in results if r["terminated_at"] is not None],
+        # After the release: how long the regrasp took [s] and the longest stay 12 cm up after it [s].
+        "regrasp_after_s": median([(r["release"]["recovery"]["grasp_step"] - r["release"]["release_step"] + 1)
+                                   * r["step_dt"] for r in results
+                                   if r["release"]["recovery"]["grasp_step"] is not None]) if release else None,
+        "lifted_after_regrasp_s": median([r["release"].get("lifted_after_regrasp_s") for r in results])
+        if release else None,
+        "lift_off_s": median([r["timing"]["lift_off_s"] for r in results]),
+        "lift_off_ratio": median([r["timing"]["lift_off_ratio"] for r in results]),
+        "down_s": median([r["timing"]["down_s"] for r in results]),
+        "down_ratio": median([r["timing"]["down_ratio"] for r in results]),
+        "set_down_s": median([r["nominal"]["set_down_time_s"] for r in results]),
+        "max_height_cm": median([r["max_height_m"] for r in results], 100.0),
+        "dtw_palm_cm": median([r["dtw_palm_m"] for r in results], 100.0),
+        "palm_mean_cm": median([r["palm_mean_m"] for r in results], 100.0),
+        "hand_rms_mean_rad": median([r["hand_rms_mean_rad"] for r in results]),
+        "palm_warped_cm": median([r.get("palm_warped_m") for r in results], 100.0),
+        "hand_rms_warped_rad": median([r.get("hand_rms_warped_rad") for r in results]),
+        "arm_target_acc_ratio": ratio(results, "arm_acc_rms"),
+        "hand_target_acc_ratio": ratio(results, "hand_acc_rms"),
+        "rollouts": results,
+    }
+
+
+def evaluate_task(env, policy, run_dir, checkpoint, out, args, repeats):
+    """Task evaluation: --repeats rollouts per start frame, and per --task-release Hand with a Forced release;
+    task.json / task.md and a video per row."""
+    rows = []
+    plans = [(f"start {start}", start, None) for start in args.starts]
+    plans += [(f"release {hand}", args.starts[0], hand) for hand in (args.task_release or [])]
+    for label, start, hand in plans:
+        release = hand is not None
+        runs = [task_rollout(env, policy, start, release=release, release_hand=None if hand == "random" else hand,
+                             wall_step=args.release_wall_step, band=args.dtw_band, release_lift_m=args.release_lift_m,
+                             release_hold_s=args.release_hold_s) for _ in range(repeats)]
+        row = task_row(label, start, hand, [result for result, _ in runs])
+        rows.append(row)
+        for result, _ in runs:
+            print(f"-- {label}: {task_line(result)}", flush=True)
+        if not args.no_video:
+            from bimanual_training.video import drawn_object, write_rollout_video
+
+            result, trace = runs[0]
+            stem = f"task_{label.replace(' ', '_')}"
+            row["video"] = f"{stem}.mp4"
+            write_rollout_video(str(out / row["video"]), trace, env.reference,
+                                f"{short_name(run_dir.name)} / {checkpoint.stem}, task {label}", result,
+                                object_name=drawn_object(env.cfg))
+    (out / "task.json").write_text(json.dumps(rows, indent=2))
+
+    def cell(value, fmt):
+        return "-" if value is None else f"{value:{fmt}}"
+
+    from bimanual_training import task_evaluation as te
+
+    lift_m = te.RELEASE_HEIGHT_M if args.release_lift_m is None else args.release_lift_m
+    hold_s = te.RELEASE_HOLD_S if args.release_hold_s is None else args.release_hold_s
+    trigger = (f"at episode step {args.release_wall_step}" if args.release_wall_step is not None
+               else f"when the basin has been {100 * lift_m:.0f} cm up for {hold_s:.2f} s")
+    lines = [f"# {run_dir.name} / {checkpoint.name}: Task evaluation", "",
+             *([f"Settings: {', '.join(args.set)}", ""] if args.set else []),
+             f"Each row: {repeats} deterministic rollouts. Success: the basin grasped by both Hands (Grip points within",
+             "5 cm), lifted 12 cm for 1 s, then set down (resting within 2 cm of its rest height, 10 cm from the",
+             "Reference's final pose) within 1.5x the Reference's length; terminations: tilted > 60 deg or off the",
+             f"Table. Release rows: a Forced release {trigger}; recovered: regrasped by both Hands,",
+             f"re-lifted 12 cm for {te.RECOVERY_HOLD_S} s and set down after it. Times: medians [s] from the start, xRef "
+             "against the",
+             "Reference's lift-off / down (last frame 2 cm up). DTW: palms (both, 6-D) against the Reference's,",
+             "per step of the warping path. Warped: the worst Limb's palm error and the worst Hand's joint RMS",
+             "error against the Reference frame the palms' DTW path matches each step with (the imitation",
+             "without the pace); aligned: the same against the frame the Phase points at (information only).", "",
+             "| rollouts | successes | recovered | terminations | lift-off [s] (xRef) | down [s] (xRef) | set down [s] "
+             "| peak [cm] | DTW palms [cm] | palm warped [cm] | hand RMS warped [rad] | palm aligned [cm] "
+             "| hand RMS aligned [rad] | arm / hand accel. xRef | video |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        recovered = "-" if r["release"] is None else (
+            f"{r['recoveries']}/{r['repeats']} ({r['releases']} released; regrasp after "
+            f"{cell(r['regrasp_after_s'], '.1f')} s, then 12 cm up {cell(r['lifted_after_regrasp_s'], '.1f')} s)")
+        lines.append(
+            f"| {r['label']} | {r['successes']}/{r['repeats']} | {recovered} | {'; '.join(r['terminations']) or '-'} | "
+            f"{cell(r['lift_off_s'], '.1f')} (x{cell(r['lift_off_ratio'], '.2f')}) | "
+            f"{cell(r['down_s'], '.1f')} (x{cell(r['down_ratio'], '.2f')}) | {cell(r['set_down_s'], '.1f')} | "
+            f"{cell(r['max_height_cm'], '.1f')} | {cell(r['dtw_palm_cm'], '.1f')} | {cell(r['palm_warped_cm'], '.1f')} | "
+            f"{cell(r['hand_rms_warped_rad'], '.3f')} | {cell(r['palm_mean_cm'], '.1f')} | "
+            f"{cell(r['hand_rms_mean_rad'], '.3f')} | {r['arm_target_acc_ratio']:.2f} / {r['hand_target_acc_ratio']:.2f} | "
+            + (f"[{r['video']}]({r['video']})" if r.get("video") else "-") + " |")
+    (out / "task.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines), flush=True)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_env_arguments(parser)
     parser.add_argument("runs", nargs="+", type=Path)
-    parser.add_argument("--starts", type=int, nargs="+", default=[0, 300, 500, 700])
+    parser.add_argument("--starts", type=int, nargs="+", default=None,
+                        help="start frames (default 0 300 500 700; 0 with --task)")
     parser.add_argument("--checkpoint", default=None, help="checkpoint file name inside each run (default: newest)")
     parser.add_argument("--repeats", type=int, default=None,
                         help="rollouts per start frame (default 5; 3 per placement in stage 3)")
@@ -449,13 +702,33 @@ def main():
                              "--release-lead frames before it")
     parser.add_argument("--cube-removal-only", action="store_true",
                         help="skip the --starts rollouts, only the --cube-removal sweep")
+    parser.add_argument("--restart-start", action="store_true",
+                        help="Restart initialization: also --repeats rollouts each begun as a Step rewind's exit "
+                             "leaves an episode (frame 0, the cube displaced on the Table)")
+    parser.add_argument("--restart-start-only", action="store_true",
+                        help="skip the --starts rollouts, only the --restart-start rollouts")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                         help="override an environment setting over the run's, e.g. --set recovery_release_steps=30 "
                              "(repeatable)")
     parser.add_argument("--tag", default=None,
-                        help="write the --forced-release sweep to eval/<checkpoint stem>/forced_<TAG>/")
+                        help="write the --forced-release sweep to eval/<checkpoint stem>/forced_<TAG>/ (--cube-removal: "
+                             "removal_<TAG>/, --restart-start: restart_<TAG>/)")
+    parser.add_argument("--task", action="store_true",
+                        help="Task evaluation of the basin instead of the tracking rollouts (scripts/evaluate.py --task)")
+    parser.add_argument("--task-release", nargs="+", default=None, choices=("left", "right", "random"),
+                        help="--task: also --repeats rollouts per Hand with a state-triggered Forced release")
+    parser.add_argument("--release-wall-step", type=int, default=None, metavar="N",
+                        help="--task-release: release at episode step N instead of by the basin's state")
+    parser.add_argument("--release-lift-m", type=float, default=None,
+                        help="--task-release: the basin this far above its rest triggers the release (0.08)")
+    parser.add_argument("--release-hold-s", type=float, default=None,
+                        help="--task-release: ... for this long (0.3 s)")
+    parser.add_argument("--dtw-band", type=int, default=None, metavar="STEPS",
+                        help="--task: Sakoe-Chiba band of the palm DTW (default none)")
     args = parser.parse_args()
     args.num_envs = 1
+    if args.starts is None:
+        args.starts = [0] if args.task else [0, 300, 500, 700]
     if args.reference is None:
         # The Reference the runs were trained on (all runs of one call must share it).
         references = {run_reference(run) for run in args.runs}
@@ -476,7 +749,7 @@ def main():
     if len(recoveries) > 1:
         raise SystemExit(f"runs with different grasp recovery settings {recoveries}: evaluate them separately")
     recovery = json.loads(recoveries.pop())
-    if args.forced_release:
+    if args.forced_release or args.task_release:
         recovery.update(recovery_enabled=True, recovery_recover_any_loss=True)
     if recovery.get("recovery_enabled"):
         print(f"grasp recovery settings: {recovery}", flush=True)
@@ -487,9 +760,16 @@ def main():
     rewind = json.loads(rewinds.pop())
     if args.cube_removal:
         rewind.update(rewind_enabled=True, rewind_any_removal=True, rewind_removal_frame=None)
+    args.restart_start = args.restart_start or args.restart_start_only
+    if args.restart_start:
+        rewind.update(rewind_enabled=True, rewind_restart_start=False)
     if rewind.get("rewind_enabled"):
         print(f"Step rewind settings: {rewind}", flush=True)
         terminations.update(rewind)
+    students = {json.dumps(run_student(run), sort_keys=True) for run in args.runs}
+    if len(students) > 1:
+        raise SystemExit("distilled Students and other policies: evaluate them separately")
+    terminations.update(json.loads(students.pop()))
     if args.set:
         overrides = parse_settings(args.set)
         print(f"overrides: {overrides}", flush=True)
@@ -517,9 +797,13 @@ def main():
             print(f"== {run_dir.name} / {checkpoint.name}", flush=True)
             policy = load_policy(env, str(checkpoint), args.device)
             aggregates = []
-            if args.stage == 3:
+            if args.task:
+                sweep = out / f"task_{args.tag}" if args.tag else out
+                sweep.mkdir(parents=True, exist_ok=True)
+                evaluate_task(env, policy, run_dir, checkpoint, sweep, args, repeats)
+            elif args.stage == 3:
                 aggregates = evaluate_placements(env, policy, run_dir, checkpoint, out, args, repeats)
-            elif not (args.forced_release_only or args.cube_removal_only):
+            elif not (args.forced_release_only or args.cube_removal_only or args.restart_start_only):
                 for start in args.starts:
                     aggregates.append(evaluate_start(env, policy, run_dir, checkpoint, out, args, repeats, start))
             if aggregates:
@@ -532,6 +816,10 @@ def main():
                 sweep = out / f"removal_{args.tag}" if args.tag else out
                 sweep.mkdir(parents=True, exist_ok=True)
                 evaluate_cube_removals(env, policy, run_dir, checkpoint, sweep, args, repeats)
+            if args.restart_start:
+                sweep = out / f"restart_{args.tag}" if args.tag else out
+                sweep.mkdir(parents=True, exist_ok=True)
+                evaluate_restart_starts(env, policy, run_dir, checkpoint, sweep, args, repeats)
             print(f"results: {out}", flush=True)
     finally:
         env.close()

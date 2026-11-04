@@ -146,6 +146,11 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         """The Reference frames ``(count,)`` the episodes of ``env_ids`` start at, given RSI's ``start``."""
         return start
 
+    def _initial_joints(self, env_ids, q, dq):
+        """The joints and velocities ``(count, 2, 26)`` the episodes of ``env_ids`` start with, given the
+        Reference's ``q``, ``dq`` at their start frames; the drive targets and the hand actions start at them."""
+        return q, dq
+
     def _advance_phase(self):
         """Advance the Phase one frame (at the top of each step's dones)."""
         self.reference_index.add_(1).clamp_(max=self.reference.last_index)
@@ -155,9 +160,17 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         Limb is scored against this step, ``(N, 2, ...)``."""
         return self.ref(key, self.reference_index)
 
+    def _following_index(self):
+        """``(N,)`` the Reference frame the feed-forward actions (reference_actions) aim at next."""
+        return (self.reference_index + 1).clamp(max=self.reference.last_index)
+
     def _palm_keypoint_std(self):
         """The palm keypoint Gaussian's width: a number, or ``(N, 1)`` per env (the Step rewind's Set-down)."""
         return self.cfg.palm_keypoint_std_m
+
+    def _hand_position_std(self):
+        """The hand joint Gaussian's width: a number, or ``(N, 1)`` per env (the Step rewind's Set-down)."""
+        return self.cfg.hand_position_std_rad
 
     def _limb_violations(self, palm_error, hand_error):
         """``(N,)`` bool each: a Limb past the palm keypoint or the hand joint threshold this step."""
@@ -283,13 +296,11 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         Not used by training: a check that the action interface and the drives can
         follow the Reference at all (scripts/evaluate.py --replay).
         """
-        following = (self.reference_index + 1).clamp(max=self.reference.last_index)
+        following = self._following_index()
         actions = torch.zeros((self.num_envs, NUM_LIMBS, ACTIONS_PER_LIMB), device=self.device)
-        for limb, side in enumerate(limbs.SIDES):
-            pose, _ = self.kinematics[limb].palm_pose_and_jacobian(self.position_targets[:, limb, :NA])
-            rotation = self.base_rotation[limb]
-            position = pose[:, :3, 3] @ rotation.T + torch.tensor(limbs.base_pose(side)[0], device=self.device)
-            quat = matrix_to_quat(rotation @ pose[:, :3, :3])
+        positions, quats = self.palm_pose_of(self.position_targets[..., :NA])
+        for limb in range(NUM_LIMBS):
+            position, quat = positions[:, limb], quats[:, limb]
             linear = self.ref("palm_position", following)[:, limb] - position
             error = normalize_canonical_quaternion(quat_multiply(
                 self.ref("palm_quat", following)[:, limb], quat * torch.tensor([-1.0, -1.0, -1.0, 1.0], device=self.device)))
@@ -300,6 +311,17 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             actions[:, limb, 6:] = ((self.ref("q", following)[:, limb, NA:] - self.default_hand[limb])
                                     / self.cfg.hand_action_scale)
         return actions.view(self.num_envs, -1)
+
+    def palm_pose_of(self, arm_q):
+        """Hand-base position ``(M, 2, 3)`` in the env frame and orientation ``(M, 2, 4)`` (xyzw, either sign)
+        of the arm joints ``arm_q`` ``(M, 2, 6)``, by the Limbs' kinematics (no simulation)."""
+        positions, quats = [], []
+        for limb, side in enumerate(limbs.SIDES):
+            pose, _ = self.kinematics[limb].palm_pose_and_jacobian(arm_q[:, limb])
+            rotation = self.base_rotation[limb]
+            positions.append(pose[:, :3, 3] @ rotation.T + torch.tensor(limbs.base_pose(side)[0], device=self.device))
+            quats.append(matrix_to_quat(rotation @ pose[:, :3, :3]))
+        return torch.stack(positions, dim=1), torch.stack(quats, dim=1)
 
     def normalize_positions(self, q):
         return (2.0 * (q - self.joint_lower) / (self.joint_upper - self.joint_lower) - 1.0).clamp(-1.0, 1.0)
@@ -381,7 +403,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             start = torch.full((count,), int(self.cfg.rsi_start_index), dtype=torch.long, device=self.device)
         start = self._choose_start(env_ids, start)
         self._before_reset(env_ids)
-        q, dq = self.ref("q", start, env_ids), self.ref("dq", start, env_ids)       # (count, 2, 26)
+        q, dq = self._initial_joints(env_ids, self.ref("q", start, env_ids), self.ref("dq", start, env_ids))
         self.reference_index[env_ids] = start
         self.palm_violation_steps[env_ids] = 0
         self.hand_violation_steps[env_ids] = 0
@@ -431,7 +453,27 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         extra = self._extra_observations()
         if extra is not None:
             observation = torch.cat((observation, extra), dim=1)
-        return {"policy": torch.nan_to_num(observation, nan=0.0, posinf=0.0, neginf=0.0)}
+        observation = torch.nan_to_num(observation, nan=0.0, posinf=0.0, neginf=0.0)
+        if self.cfg.student_observations:
+            # Distillation: the Teacher's observations unchanged, the Student's without the privileged inputs.
+            return {"policy": observation, "student": observation[:, self._student_kept],
+                    "privileged": observation[:, self._student_privileged]}
+        return {"policy": observation}
+
+    def _configure_gym_env_spaces(self):
+        super()._configure_gym_env_spaces()
+        if not self.cfg.student_observations:
+            return
+        from isaaclab.envs.utils.spaces import spec_to_gym_space
+
+        kept, privileged, _ = self.cfg.student_observation_layout()
+        if len(kept) + len(privileged) != self.cfg.observation_space:
+            raise ValueError(f"student observation layout of {len(kept)} + {len(privileged)} values, "
+                             f"the observations {self.cfg.observation_space}")
+        self.single_observation_space["student"] = spec_to_gym_space(len(kept))
+        self.single_observation_space["privileged"] = spec_to_gym_space(len(privileged))
+        self._student_kept = torch.tensor(kept, dtype=torch.long, device=self.device)
+        self._student_privileged = torch.tensor(privileged, dtype=torch.long, device=self.device)
 
     def _compute_metrics(self):
         cfg = self.cfg
@@ -450,7 +492,7 @@ class BimanualMotionImitationEnv(DirectRLEnv):
         terms = {
             "palm_keypoint": (cfg.palm_keypoint_weight, gaussian(palm_mse, self._palm_keypoint_std())),
             "hand_position": (cfg.hand_position_weight,
-                              gaussian(hand_q_error.square().mean(-1), cfg.hand_position_std_rad)),
+                              gaussian(hand_q_error.square().mean(-1), self._hand_position_std())),
             "hand_velocity": (cfg.hand_velocity_weight,
                               gaussian(hand_dq_error.square().mean(-1), cfg.hand_velocity_std_rad_per_s)),
             "hand_action_rate": (cfg.hand_action_rate_weight,
@@ -513,7 +555,13 @@ class BimanualMotionImitationEnv(DirectRLEnv):
             self._terminations["stage"] = immediate
             early = early | immediate
         timeout = self.reference_index >= self.reference.last_index
-        self._reward = torch.nan_to_num(torch.where(finite, reward, 0.0), nan=0.0, posinf=0.0, neginf=0.0)
+        if self.cfg.task_episode_steps is not None:
+            # Task evaluation: only a blown-up world ends the episode early (the evaluation applies its
+            # own physical terminations), and it runs for its time budget, not to the Reference's end.
+            early = ~finite
+            self._terminations = {"non_finite": ~finite}
+            timeout = self.episode_length_buf >= self.cfg.task_episode_steps
+        self._reward =torch.nan_to_num(torch.where(finite, reward, 0.0), nan=0.0, posinf=0.0, neginf=0.0)
         self._metrics = metrics
         self._early = early
         return early, timeout & ~early

@@ -52,6 +52,26 @@ def parse_settings(pairs):
     return settings
 
 
+# Settings a run's config.json records that describe that run's own episode, not its task: never
+# carried over to another run (run_env_settings).
+RUN_OWN_SETTINGS = ("stage", "left_limb", "right_limb", "rsi_start_index", "recovery_forced_release_frame",
+                    "recovery_forced_release_hand", "rewind_removal_frame", "rewind_restart_start", "placement_index",
+                    "task_episode_steps")
+
+
+def run_env_settings(env_config):
+    """``(stage, settings)`` from a run's config.json ``"env"``: its Training stage and its environment
+    settings (this project's, not Isaac Lab's: no sim, scene, seed or spaces), as overrides for make_env,
+    so another process builds the environment the run was trained in (e.g. a Distillation's Teacher's)."""
+    from isaaclab.envs import DirectRLEnvCfg
+
+    from bimanual_training.motion_imitation_cfg import BimanualPlacementImitationEnvCfg
+
+    ours = set(BimanualPlacementImitationEnvCfg().to_dict()) - set(DirectRLEnvCfg.__dataclass_fields__)
+    ours -= set(RUN_OWN_SETTINGS)
+    return int(env_config.get("stage", 1)), {key: value for key, value in env_config.items() if key in ours}
+
+
 def make_env(args, **overrides):
     """``(env, exit_stack)``; close the stack after ``env.close()``."""
     from isaaclab.app import launch_simulation
