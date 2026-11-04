@@ -33,7 +33,7 @@ OBJECT_OBSERVATIONS_PER_LIMB = 3 + 6
 GRIP_OBSERVATIONS_PER_LIMB = 3
 # The rigid basin has Grip points too, its two grip bars (one per Hand, the left Hand's first); they
 # are observed only with grasp recovery (below), not in the articulated Objects' layout.
-GRIP_POINTS = {"book": 1, "bag": 2, "bag_sealed": 2, "basin": 2}
+GRIP_POINTS = {"book": 1, "bag": 2, "bag_sealed": 2, "bag_original": 2, "basin": 2}
 # A Scene with extra free bodies (scene.EXTRA_OBJECTS: the cube beside the basin) appends,
 # last, per extra body and Limb its centre and 6D orientation in the Hand-base frame.
 EXTRA_OBJECT_OBSERVATIONS_PER_LIMB = 3 + 6

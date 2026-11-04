@@ -1,4 +1,4 @@
-"""The coffee bag Objects "bag" and "bag_sealed" (CONTEXT.md) as an Isaac Lab articulation.
+"""The coffee bag Objects "bag", "bag_sealed" and "bag_original" (CONTEXT.md) as an Isaac Lab articulation.
 
 The bag stands in for a soft body: scene.BAG_SEGMENTS rigid boxes along its length,
 joined at each junction by a sprung bending hinge (about y) and a sprung twisting hinge
@@ -46,14 +46,14 @@ from bimanual_dg5fs import scene
 from bimanual_training.basin import _xyzw
 from bimanual_training.book import _friction, _mass, _quatf
 
-BAGS = ("bag", "bag_sealed")
+BAGS = ("bag", "bag_sealed", "bag_original")
 ROOT_BODY = 1                          # "object" in scene.bag_model()
 
 
 def bag_model(object_name):
     if object_name not in BAGS:
         raise ValueError(f"{object_name!r} is not a bag; choose one of {BAGS}")
-    return scene.bag_model(sealed=object_name == "bag_sealed")
+    return scene.bag_model(sealed=object_name == "bag_sealed", end_lift=scene.bag_end_lift(object_name))
 
 
 def _body_poses(model):
@@ -68,7 +68,7 @@ def _body_poses(model):
 def end_points(object_name):
     """The bag's two short ends, the points the Hands lift it by: ``[(body name, (3,) point in that
     body's frame)]``, the +x end first (towards the left Hand, limbs.SIDES order), then the -x end.
-    The outer tip of a rounded end (bag), or the centre of its sealed seam (bag_sealed)."""
+    The outer tip of a rounded end (bag, bag_original), or the centre of its sealed seam (bag_sealed)."""
     model = bag_model(object_name)
     last = scene.BAG_SEGMENTS - 1
     segment = scene.BAG_SIZE[0] / scene.BAG_SEGMENTS
@@ -80,7 +80,9 @@ def end_points(object_name):
             point = model.geom_pos[geom].copy()
         else:
             # The end segment's body sits on its inner junction (mid-height): its box reaches sign * segment,
-            # the rounded end (geom bag_end_<side>) BAG_END_ROUND further, at mid-height.
+            # the rounded end (geom bag_end_<side>) BAG_END_ROUND further. Its tip is at mid-height for
+            # bag_original (end_lift 0); the plain bag's ramp raises it by end_lift / 2, but its point
+            # stays at mid-height, as its policies were trained.
             geom = model.geom(f"bag_end_{side}").id
             point = np.array([sign * (segment + scene.BAG_END_ROUND), 0.0, 0.0])
         if model.body(model.geom_bodyid[geom]).name != body:
@@ -228,7 +230,7 @@ def harden_against_bag(stage, collider_path):
 
 @configclass
 class BagCfg(RigidObjectSpawnerCfg):
-    """Spawns the Scene's bag ``object_name`` ("bag" or "bag_sealed"); masses, inertias, friction,
+    """Spawns the Scene's bag ``object_name`` ("bag", "bag_sealed" or "bag_original"); masses, inertias, friction,
     contacts and joints come from the Scene, not from ``mass_props`` or a physics material."""
 
     func: Callable = spawn_bag

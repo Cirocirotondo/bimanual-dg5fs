@@ -114,8 +114,9 @@ def test_reentry_frame_picks_the_nearest_frame_seen_from_the_grip_point():
 
 
 def test_observation_sizes():
-    assert [object_observation_space(name) for name in ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed")] \
-        == [223, 223, 231, 241, 255, 255]
+    assert [object_observation_space(name)
+            for name in ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed", "bag_original")] \
+        == [223, 223, 231, 241, 255, 255, 255]
     assert RECOVERY_OBSERVATIONS_PER_LIMB == 5
     assert object_observation_space("basin", recovery_enabled=True) == 233
     assert BimanualObjectImitationEnvCfg().recovery_enabled is False

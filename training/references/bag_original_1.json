@@ -1,0 +1,22 @@
+{
+  "demonstration": "20261021_080612_bag_original_trimmed.npz",
+  "object": "bag_original",
+  "object_joints": [
+    "bag_bend_0",
+    "bag_twist_0",
+    "bag_bend_1",
+    "bag_twist_1",
+    "bag_bend_2",
+    "bag_twist_2",
+    "bag_bend_3",
+    "bag_twist_3",
+    "bag_bend_4",
+    "bag_twist_4"
+  ],
+  "frames": 1001,
+  "duration_s": 20.0,
+  "dt": 0.02,
+  "lowpass_hz": 3.0,
+  "resampled_from_samples": 1002,
+  "extra_objects": []
+}

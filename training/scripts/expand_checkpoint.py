@@ -20,7 +20,7 @@ loads it without one) and iteration 0, so the stage-2 run counts from 0.
 
 The size is stage 2's with the given Object: 223 for the cube and the basin, 231
 for the book (its hinge and cover lip are appended after the rigid Objects' layout),
-255 for bag and bag_sealed (10 joints and both short ends), 241 for basin_cube.
+255 for bag, bag_sealed and bag_original (10 joints and both short ends), 241 for basin_cube.
 --recovery adds grasp recovery's 10 (per Limb its Grip point in its Hand-base frame, its
 lost bit and its own Phase; motion_imitation_cfg.RECOVERY_OBSERVATIONS_PER_LIMB), last:
 233 for the basin, the only Object it supports. --rewind adds the Step rewind's Set-down bit (1;

@@ -85,7 +85,7 @@ def object_mesh(object_name):
 
 def joint_caption(object_name, joint_q):
     """A caption line for an articulated Object's joints (scene.OBJECT_JOINTS order)."""
-    if object_name in ("bag", "bag_sealed"):
+    if object_name in scene.BAGS:
         names = scene.OBJECT_JOINTS[object_name]
         bends = [abs(q) for name, q in zip(names, joint_q) if "_bend_" in name]
         twists = [abs(q) for name, q in zip(names, joint_q) if "_twist_" in name]

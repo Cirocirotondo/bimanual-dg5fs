@@ -87,9 +87,9 @@ def rotation_angle(a, b):
     return 2.0 * torch.acos(dot)
 
 
-TRAINED_OBJECTS = ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed")
+TRAINED_OBJECTS = ("cube", "basin", "book", "basin_cube", "bag", "bag_sealed", "bag_original")
 BASINS = ("basin", "basin_cube")
-BAGS = ("bag", "bag_sealed")
+BAGS = ("bag", "bag_sealed", "bag_original")
 
 
 def fore_edge_in_cover():
