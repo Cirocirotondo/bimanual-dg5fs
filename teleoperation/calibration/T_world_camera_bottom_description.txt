@@ -2,9 +2,18 @@ Pose of the bottom camera (RealSense D455, serial 138322253845) in the World boa
 
 T_world_camera_bottom = T_world_camera (overhead D435i, unchanged) @ T_D435i_D455.
 
-T_D435i_D455 was estimated on 2026-10-12 from a screen recording of realsense-viewer
-showing both colour streams while a double-sided ChArUco board (5x7, 35 mm squares,
-the back printed mirrored so both faces share one board frame) was moved between the
-cameras: 201 frames with the board seen by both, AX = YB solved for the camera-to-camera
-transform and the face-to-face transform (found to be ~identity, a few mm).
-Residuals: rotation 0.52 deg, translation 3.7 mm (median). Camera distance 1.118 m.
+T_D435i_D455 was re-estimated on 2026-10-21 (the D455 had been moved: its background shifted
+~160 px, a ~12.5 deg turn, while the overhead D435i's background stayed within 1 px of the
+2026-10-12 recording, so T_world_camera.npy is still valid). Source: a screen recording of
+realsense-viewer showing both colour streams (both 1280x720, panels resized back to it) while
+the double-sided ChArUco board (5x7, 35 mm squares, the back printed mirrored so both faces
+share one board frame) was moved between the cameras: 301 frames with the board seen by both,
+of which the 54 quasi-static ones (board motion < 8 mm between frames, the two streams are not
+synchronised) were used; AX = YB solved for the camera-to-camera transform and the
+face-to-face transform (~identity again: 0.7 deg, 6 mm).
+Residuals: rotation 0.38 deg, translation 4.5 mm (median). Camera distance 1.140 m.
+Change from the 2026-10-12 calibration: 12.6 deg, 12.5 cm (a point 0.5 m in front of the
+bottom camera moves by 11 cm in the world frame).
+
+Previous calibration (2026-10-12, 201 frames, residuals 0.52 deg / 3.7 mm, distance 1.118 m):
+T_world_camera_bottom.npy.20261021_094309.bak
